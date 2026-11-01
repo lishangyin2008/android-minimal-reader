@@ -5,11 +5,9 @@ import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
-import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
-import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.view.HapticFeedbackConstants;
@@ -18,68 +16,66 @@ import android.view.VelocityTracker;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.accessibility.AccessibilityNodeInfo;
-import android.view.animation.OvershootInterpolator;
+import android.view.animation.DecelerateInterpolator;
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Horizontal row of upright spines. A pure drawing surface: the owner supplies the catalogue and
- * handles the two navigation outcomes. Dragging moves the shelf and settles the nearest book into
- * the centre slot; only a tap (or an accessibility click) actually opens a book.
+ * Horizontal row of upright spines with variable width. A pure drawing surface: the owner supplies
+ * the catalogue and handles the two navigation outcomes. The row position is a fractional "scroll"
+ * along the cumulative centre stops of {@link ShelfGeometry}; the book nearest the centre rises
+ * continuously with it. A tap on the centred, settled book opens it; any other tap only centres it.
  */
 @android.annotation.SuppressLint("ViewConstructor") // Programmatic view requires palette and interaction owner.
 final class ShelfView extends View {
     interface Listener { void onOpen(long bookId); void onClose(); }
 
-    private static final float SPINE_W = 46, GAP = 18, STRIDE = SPINE_W + GAP;
-    private static final float TOP_FRACTION = .22f, BOTTOM_FRACTION = .12f;    private static final float SELECTED_GROW = 4;
+    private static final float GAP = 16, RAISE = 18, DEPTH = 14, RUBBER = 36;
+    private static final float TOP_FRACTION = .22f, BOTTOM_FRACTION = .12f;
     private static final float TITLE_SIZE = 15, TITLE_MIN = 9, TITLE_LINE_FACTOR = 1.35f;
     private static final float LABEL_SIZE = 10;
-    private static final float CLOSE_DRAG = 60;
+    private static final float FLING_SECONDS = .12f, MAX_VELOCITY = 3500;
     private static final String EMPTY_HINT = "书架还是空的 · 点 + 导入";
     private static final String ELLIPSIS = "…";
 
     private final Palette colors;
     private final Listener listener;
-    private final float density, touchSlop;
+    private final float density;
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path path = new Path();
     private final RectF rect = new RectF();
     private final Typeface serif = Typeface.create("serif", Typeface.NORMAL);
     private final Typeface sans = Typeface.create("sans-serif", Typeface.NORMAL);
-    private final OvershootInterpolator snapEase = new OvershootInterpolator(.55f);
+    private final DecelerateInterpolator settleEase = new DecelerateInterpolator(1.6f);
     private final List<Book> books = new ArrayList<>();
     private final StringBuilder scratch = new StringBuilder();
+    private final ShelfGeometry geo = new ShelfGeometry();
+    private final ShelfGesture gesture;
+    private final float[] poly = new float[12], box = new float[4];
 
-    private int selected = -1;
     private String[] labels = new String[0];
     private float baseTop, baseBottom;
-
-    private final int normalTop, normalBottom, selectedTop, selectedBottom, creaseColor, shadowColor;
-    private Shader normalShader, selectedShader;
+    private final int normalFront, selectedFront, creaseColor, shadowRgb;
 
     private ValueAnimator snap;
     private VelocityTracker velocity;
-    private boolean tracking, verticalIntent;
-    private int activePointer;
-    private int pendingSelection = -1;   // selection committed when the settle animation lands
-    private int crossedIndex = -1;       // last spine the drag crossed, for the ratchet tick
-    private float downX, downY, dragStart, dragX, closePull;
+    private boolean tracking, wasSettled;
+    private int activePointer, selected = -1;
+    private int snapTarget = -1;         // stop the running settle will land on
+    private int crossedIndex = -1;       // last spine the row crossed, for the ratchet tick
+    private float scroll, dragStartScroll, closePull, downX, downY;
 
     ShelfView(Context context, Palette colors, Listener listener) {
         super(context);
         this.colors = colors;
         this.listener = listener;
         this.density = getResources().getDisplayMetrics().density;
-        this.touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
-        int normal = blend(colors.paper, colors.background, .52f);
-        normalTop = normal;
-        normalBottom = blend(normal, colors.ink, .06f);
-        selectedTop = colors.paper;
-        selectedBottom = blend(colors.paper, colors.ink, .05f);
+        this.gesture = new ShelfGesture(ViewConfiguration.get(context).getScaledTouchSlop(), density);
+        normalFront = blend(colors.paper, colors.background, .52f);
+        selectedFront = colors.paper;
         creaseColor = withAlpha(colors.ink, colors.dark ? 60 : 44);
-        shadowColor = colors.dark ? 0x66000000 : 0x2e5a4a35;
+        shadowRgb = colors.dark ? 0x000000 : 0x5a4a35;
         text.setTypeface(sans);
         updateContentDescription();
         setClickable(true);
@@ -93,41 +89,49 @@ final class ShelfView extends View {
     void setBooks(List<Book> source, long selectedId) {
         books.clear();
         if (source != null) books.addAll(source);
-        labels = new String[books.size()];
-        for (int i = 0; i < books.size(); i++) {
+        int n = books.size();
+        labels = new String[n];
+        float[] widths = new float[n];
+        selected = -1;
+        for (int i = 0; i < n; i++) {
             Book book = books.get(i);
             labels[i] = "《" + safe(book.title) + "》· " + safe(book.author);
+            widths[i] = dp(SpineMetrics.shelfWidthDp(SpineMetrics.normalized(book.chars)));
+            if (book.id == selectedId) selected = i;
         }
-        selected = -1;
-        for (int i = 0; i < books.size(); i++) {
-            if (books.get(i).id == selectedId) { selected = i; break; }
-        }
-        if (selected < 0 && !books.isEmpty()) selected = 0;
-        cancelSnap();
-        releaseVelocity();
-        tracking = false; verticalIntent = false;
-        dragX = 0; closePull = 0; pendingSelection = -1; crossedIndex = -1;
-        updateContentDescription();
-        invalidate();
+        if (selected < 0 && n > 0) selected = 0;
+        geo.set(widths, n, dp(GAP), dp(DEPTH));
+        resetInteraction();
     }
 
     /** Called whenever the shelf becomes the visible surface: discard any half-finished gesture. */
-    void onShown() {
+    void onShown() { resetInteraction(); }
+
+    /** Cancels every stale callback and lands deterministically on the selected stop. */
+    private void resetInteraction() {
         cancelSnap();
         releaseVelocity();
-        tracking = false; verticalIntent = false;
-        dragX = 0; closePull = 0; pendingSelection = -1; crossedIndex = -1;
+        tracking = false; wasSettled = false;
+        gesture.cancel();
+        closePull = 0; snapTarget = -1;
+        scroll = selected >= 0 && selected < geo.count() ? geo.stop(selected) : 0f;
+        crossedIndex = selected;
         updateContentDescription();
         invalidate();
     }
 
     @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         computeBounds(h);
-        if (h <= 0) { normalShader = null; selectedShader = null; return; }
-        normalShader = new LinearGradient(0, baseTop, 0, baseBottom, normalTop, normalBottom,
-                Shader.TileMode.CLAMP);
-        selectedShader = new LinearGradient(0, baseTop - dp(SELECTED_GROW), 0, baseBottom + dp(SELECTED_GROW),
-                selectedTop, selectedBottom, Shader.TileMode.CLAMP);
+        // Resize or rotation: abandon the gesture and land on the nearest stop without animating.
+        cancelSnap();
+        releaseVelocity();
+        tracking = false;
+        gesture.cancel();
+        closePull = 0; snapTarget = -1;
+        int index = geo.nearest(scroll);
+        if (index >= 0) { scroll = geo.stop(index); selected = index; }
+        crossedIndex = selected;
+        updateContentDescription();
     }
 
     /** Spine band vertically centred, capped so a tablet does not stretch the spines into poles. */
@@ -138,32 +142,18 @@ final class ShelfView extends View {
     }
 
     // ------------------------------------------------------------------ geometry
-    // One source of truth for drawing, hit-testing, snapping and spineBounds(); nothing else may
-    // recompute a spine position on its own.
+    // One source of truth: ShelfGeometry.silhouette feeds drawing, hit-testing and spineBounds().
 
-    /** True when every spine fits on screen: the row is then centred as a whole. */
-    private boolean shortRow() {
-        return !books.isEmpty() && (books.size() - 1) * dp(STRIDE) <= getWidth() - dp(SPINE_W);
-    }
+    private float lift(int index) { return geo.weight(index, scroll) * dp(RAISE); }
 
-    /** Horizontal offset that centres a short row as a whole; zero for a scrolling row. */
-    private float rowShift(int selection) {
-        if (!shortRow()) return 0f;
-        return (selection - (books.size() - 1) * .5f) * dp(STRIDE);
-    }
-
-    /** Centre of the selected spine: view centre plus the drag offset plus the short-row shift. */
-    private float rowCenterX(int w) {
-        return w * .5f + dragX + rowShift(selected);
-    }
-
-    private float spineLeft(int index, int w, float centerX) {
-        return centerX + (index - selected) * dp(STRIDE) - dp(SPINE_W) * .5f;
+    private void shape(int index, float[] out) {
+        geo.silhouette(index, scroll, getWidth() * .5f, baseTop + closePull, baseBottom + closePull,
+                lift(index), out);
     }
 
     /**
-     * Book spine rectangle in this view's coordinate space, using exactly the geometry {@link #drawSpine}
-     * uses. Null when the book is unknown, the view has no size, or the spine is fully off screen.
+     * Book silhouette bounds in this view's coordinate space, from the same polygon that is drawn
+     * and hit-tested. Null when the book is unknown, the view has no size, or it is fully off screen.
      */
     android.graphics.RectF spineBounds(long bookId) {
         int w = getWidth();
@@ -174,11 +164,10 @@ final class ShelfView extends View {
         }
         if (index < 0) return null;
         computeBounds(getHeight());
-        float left = spineLeft(index, w, rowCenterX(w));
-        float grow = index == selected ? dp(SELECTED_GROW) : 0;
-        RectF bounds = new RectF(left, baseTop - grow + closePull,
-                left + dp(SPINE_W), baseBottom + grow + closePull);
-        return bounds.right <= 0 || bounds.left >= w ? null : bounds;
+        float[] p = new float[12], b = new float[4];
+        shape(index, p);
+        ShelfGeometry.bounds(p, b);
+        return b[2] <= 0 || b[0] >= w ? null : new RectF(b[0], b[1], b[2], b[3]);
     }
 
     private static String safe(String value) { return value == null ? "" : value; }
@@ -210,15 +199,14 @@ final class ShelfView extends View {
         if (w <= 0 || h <= 0) return;
         if (books.isEmpty()) { drawEmpty(c, w, h); return; }
         computeBounds(h);
-        // A short row is centred as a whole; a long row scrolls so the chosen book sits in the middle.
-        float centerX = rowCenterX(w);
-        // Muted spines first so the chosen one stays on top of its neighbours.
+        int front = geo.nearest(scroll);
+        // Muted spines first so the raised one stays on top of its neighbours.
         for (int i = 0; i < books.size(); i++) {
-            if (i != selected) drawSpine(c, i, w, centerX);
+            if (i != front) drawSpine(c, i, w);
         }
-        if (selected >= 0 && selected < books.size()) {
-            drawSpine(c, selected, w, centerX);
-            drawLabel(c, w, baseBottom, centerX);
+        if (front >= 0) {
+            drawSpine(c, front, w);
+            drawLabel(c, w, front);
         }
     }
 
@@ -228,43 +216,62 @@ final class ShelfView extends View {
         c.drawText(EMPTY_HINT, w * .5f, h * .5f, text);
     }
 
-    private void drawSpine(Canvas c, int index, int w, float centerX) {
-        float left = spineLeft(index, w, centerX);
-        if (left > w + dp(8) || left + dp(SPINE_W) < -dp(8)) return;
-        boolean chosen = index == selected;
-        float grow = chosen ? dp(SELECTED_GROW) : 0;
-        float top = baseTop - grow + closePull;
-        float bottom = baseBottom + grow + closePull;
-        rect.set(left, top, left + dp(SPINE_W), bottom);
-        float radius = dp(3);
+    private void drawSpine(Canvas c, int index, int w) {
+        shape(index, poly);
+        ShelfGeometry.bounds(poly, box);
+        if (box[2] < -dp(8) || box[0] > w + dp(8)) return;
+        float weight = geo.weight(index, scroll);
+        float x0 = poly[0], x1 = poly[2], bottom = poly[1], top = poly[11];
+        float dx = geo.depthX(), dy = geo.depthY();
+        // Contact shadow stays on the shelf line and widens/darkens as the volume rises.
+        float lift = weight * dp(RAISE);
+        float baseY = bottom + lift;
         fill.setStyle(Paint.Style.FILL);
-        fill.setShader(chosen ? selectedShader : normalShader);
-        if (fill.getShader() == null) fill.setColor(chosen ? selectedTop : normalTop);
-        if (chosen) fill.setShadowLayer(dp(12), 0, dp(4), shadowColor);
-        c.drawRoundRect(rect, radius, radius, fill);
-        if (chosen) fill.clearShadowLayer();
-        fill.setShader(null);
-        if (chosen) {
-            fill.setStyle(Paint.Style.STROKE); fill.setStrokeWidth(dp(1)); fill.setColor(colors.rim);
-            c.drawRoundRect(rect, radius, radius, fill); fill.setStyle(Paint.Style.FILL);
+        fill.setColor(withAlpha(shadowRgb, Math.round((colors.dark ? 70 : 34) * (.45f + .55f * weight))));
+        rect.set(x0 - dp(2), baseY + dy - dp(2) * (1 + weight), x1 + dx + dp(2) + dp(4) * weight,
+                baseY + dp(3) + dp(3) * weight);
+        c.drawOval(rect, fill);
+
+        int frontColor = blend(normalFront, selectedFront, weight);
+        // Side (right) face, darker.
+        fill.setColor(blend(frontColor, colors.ink, colors.dark ? .30f : .17f));
+        path.reset();
+        path.moveTo(x1, bottom); path.lineTo(x1 + dx, bottom + dy);
+        path.lineTo(x1 + dx, top + dy); path.lineTo(x1, top); path.close();
+        c.drawPath(path, fill);
+        // Top face, lighter.
+        fill.setColor(blend(frontColor, 0xffffffff, colors.dark ? .10f : .45f));
+        path.reset();
+        path.moveTo(x0, top); path.lineTo(x1, top);
+        path.lineTo(x1 + dx, top + dy); path.lineTo(x0 + dx, top + dy); path.close();
+        c.drawPath(path, fill);
+        // Front face.
+        fill.setColor(frontColor);
+        rect.set(x0, top, x1, bottom);
+        c.drawRect(rect, fill);
+        // Brightness: a little extra light on the raised book, restrained.
+        if (weight > .01f) {
+            fill.setColor(withAlpha(0xffffff, Math.round(weight * (colors.dark ? 10 : 36))));
+            c.drawRect(rect, fill);
         }
-        // Hinge crease: one hairline, clipped to the rounded spine so it never leaks past the corner.
-        c.save();
-        path.reset(); path.addRoundRect(rect, radius, radius, Path.Direction.CW);
-        c.clipPath(path);
-        fill.setStrokeWidth(dp(1)); fill.setColor(creaseColor);
-        float crease = left + dp(6);
+        // Silhouette outline from the same vertices.
+        fill.setStyle(Paint.Style.STROKE); fill.setStrokeWidth(dp(1));
+        fill.setColor(withAlpha(colors.rim, Math.round(70 + 150 * weight)));
+        path.reset();
+        path.moveTo(poly[0], poly[1]);
+        for (int k = 2; k < 12; k += 2) path.lineTo(poly[k], poly[k + 1]);
+        path.close();
+        c.drawPath(path, fill);
+        // Hinge crease: one hairline near the left of the front face.
+        fill.setColor(creaseColor);
+        float crease = x0 + Math.min(dp(6), (x1 - x0) * .2f);
         c.drawLine(crease, top + dp(8), crease, bottom - dp(8), fill);
-        if (chosen) {
-            fill.setColor(withAlpha(0xffffff, colors.dark ? 18 : 96));
-            c.drawLine(crease + dp(1), top + dp(8), crease + dp(1), bottom - dp(8), fill);
-        }
-        c.restore();
-        drawVerticalTitle(c, left, top, bottom, chosen, index);
+        fill.setStyle(Paint.Style.FILL);
+        drawVerticalTitle(c, x0, x1, top, bottom, weight > .5f, index);
     }
 
     /** Title read top to bottom. Long titles shrink to 9dp, then lose glyphs to an ellipsis. */
-    private void drawVerticalTitle(Canvas c, float left, float top, float bottom, boolean chosen, int index) {
+    private void drawVerticalTitle(Canvas c, float x0, float x1, float top, float bottom, boolean chosen, int index) {
         String title = safe(books.get(index).title);
         int length = title.length();
         if (length == 0) return;
@@ -278,7 +285,7 @@ final class ShelfView extends View {
         float firstCenter = (bandTop + bandBottom) * .5f - block * .5f;
         text.setTypeface(serif); text.setTextAlign(Paint.Align.CENTER);
         text.setTextSize(size); text.setColor(chosen ? colors.ink : colors.muted);
-        float x = left + dp(SPINE_W) * .5f;
+        float x = (x0 + x1) * .5f;
         for (int i = 0; i < count; i++) {
             float baseline = firstCenter + step * i + size * .35f;
             if (i == count - 1 && count < length) c.drawText(ELLIPSIS, x, baseline, text);
@@ -286,13 +293,14 @@ final class ShelfView extends View {
         }
     }
 
-    /** One line of 10dp text under the chosen spine: 《书名》· 作者. */
-    private void drawLabel(Canvas c, int w, float baseBottom, float centerX) {
-        if (selected < 0 || selected >= labels.length) return;
-        String label = labels[selected];
+    /** One line of 10dp text under the raised spine: 《书名》· 作者. */
+    private void drawLabel(Canvas c, int w, int front) {
+        if (front < 0 || front >= labels.length) return;
+        String label = labels[front];
         if (label == null || label.isEmpty()) return;
         text.setTypeface(sans); text.setTextSize(dp(LABEL_SIZE)); text.setColor(colors.muted);
-        float baseline = Math.min(baseBottom + dp(SELECTED_GROW) + dp(16) + closePull, getHeight() - dp(8));
+        float baseline = Math.min(baseBottom + dp(16) + closePull, getHeight() - dp(8));
+        float centerX = geo.frontCenterX(front, scroll, w * .5f);
         float maxWidth = w - dp(24);
         text.setTextAlign(Paint.Align.CENTER);
         if (text.measureText(label) <= maxWidth) { c.drawText(label, centerX, baseline, text); return; }
@@ -313,58 +321,65 @@ final class ShelfView extends View {
     @Override public boolean onTouchEvent(MotionEvent event) {
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
+            if (books.isEmpty()) return true;
+            // A new DOWN supersedes everything: stale callbacks die, and a tap that lands while the
+            // row is still settling may only re-centre, never open.
+            boolean settled = snap == null && !tracking && atStop();
             cancelSnap();
             releaseVelocity();
-            pendingSelection = -1;
-            tracking = true; verticalIntent = false;
+            computeBounds(getHeight());
+            wasSettled = settled;
+            tracking = !books.isEmpty();
+            snapTarget = -1; closePull = 0;
             activePointer = event.getPointerId(0);
             downX = event.getX(); downY = event.getY();
-            dragStart = dragX; closePull = 0;
-            crossedIndex = nearestIndex(dragX);
+            dragStartScroll = scroll;
+            crossedIndex = geo.nearest(scroll);
+            gesture.begin(downX, downY);
             trackVelocity(event);
             return true;
         }
         if (!tracking) return true;
-        if (action == MotionEvent.ACTION_POINTER_DOWN) {
-            // A second finger abandons the gesture: never guess which book was meant, but still settle.
+        if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_CANCEL) {
             absorbGesture();
             return true;
         }
         int index = event.findPointerIndex(activePointer);
         if (index < 0) { absorbGesture(); return true; }
         trackVelocity(event);
-        float dx = event.getX(index) - downX, dy = event.getY(index) - downY;
+        float x = event.getX(index), y = event.getY(index);
         if (action == MotionEvent.ACTION_MOVE) {
-            if (!verticalIntent && dy > Math.abs(dx) * 1.2f && dy > 0) verticalIntent = true;
-            if (verticalIntent) closePull = Math.min(dp(24), Math.max(0, dy * .35f));
-            else { dragX = damp(dragStart + dx); ratchet(); }
+            ShelfGesture.State state = gesture.move(x, y);
+            if (state == ShelfGesture.State.HORIZONTAL) {
+                scroll = geo.rubber(dragStartScroll - gesture.horizontalTravel(x), dp(RUBBER));
+                trackSelection();
+            } else if (state == ShelfGesture.State.VERTICAL_CLOSE) {
+                closePull = Math.min(dp(24), Math.max(0f, gesture.dy() * .35f));
+            }
             invalidate();
             return true;
         }
         if (action == MotionEvent.ACTION_UP) {
-            boolean tap = Math.max(Math.abs(dx), Math.abs(dy)) <= touchSlop;
-            boolean close = verticalIntent && dy > dp(CLOSE_DRAG) && dy > Math.abs(dx) * 1.2f;
-            tracking = false; closePull = 0;
+            move(x, y);
+            tracking = false;
             float velocityX = releaseVelocity();
-            if (close) { dragX = dragStart; invalidate(); listener.onClose(); return true; }
-            if (tap) { resetDrag(); tapAt(downX, downY); return true; }
-            // Fling projection: the row coasts to where the release velocity would carry it.
-            float projected = dragX + velocityX * .12f;
-            snapTo(nearestIndex(projected));
+            ShelfGesture.State state = gesture.state();
+            boolean close = gesture.shouldClose(), tap = gesture.isTap();
+            gesture.cancel();
+            closePull = 0;
+            if (close) { settleTo(geo.nearest(scroll)); invalidate(); listener.onClose(); return true; }
+            if (tap) { tapAt(downX, downY); return true; }
+            if (state == ShelfGesture.State.HORIZONTAL) {
+                settleTo(geo.flingTarget(scroll, velocityX, dp(MAX_VELOCITY), FLING_SECONDS));
+            } else {
+                settleTo(geo.nearest(scroll));
+            }
             return true;
         }
-        if (action == MotionEvent.ACTION_CANCEL) { absorbGesture(); return true; }
         return true;
     }
 
-    /** Gear ratchet: every spine the drag crosses ticks; a short row also moves the highlight live. */
-    private void ratchet() {
-        int nearest = nearestIndex(dragX);
-        if (nearest == crossedIndex) return;
-        crossedIndex = nearest;
-        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-        if (shortRow() && nearest >= 0 && nearest != selected) select(nearest);
-    }
+    private void move(float x, float y) { gesture.move(x, y); }
 
     private void trackVelocity(MotionEvent event) {
         if (velocity == null) velocity = VelocityTracker.obtain();
@@ -382,103 +397,74 @@ final class ShelfView extends View {
         return Math.max(-8000f, Math.min(8000f, vx));
     }
 
-    /** A tap opens the book under the finger, or the centred one when the backdrop was hit. */
+    /** The settled, centred book opens; any other book (or a tap mid-settle) only centres. */
     private void tapAt(float x, float y) {
         int hit = bookAt(x, y);
-        if (hit >= 0) {
-            if (hit != selected) select(hit);
+        int centred = geo.nearest(scroll);
+        if (hit < 0 || centred < 0) { settleTo(centred); return; }
+        if (ShelfTapPolicy.shouldOpen(hit, centred, wasSettled)) {
+            settleTo(hit);
             listener.onOpen(books.get(hit).id);
         } else {
-            performClick();
+            settleTo(hit);
         }
     }
 
+    /** Hit test against the drawn silhouettes; the raised (nearest) book wins overlaps. */
     private int bookAt(float x, float y) {
-        int w = getWidth();
-        if (books.isEmpty() || w <= 0) return -1;
-        computeBounds(getHeight());
-        float centerX = rowCenterX(w);
+        if (books.isEmpty() || getWidth() <= 0) return -1;
+        int front = geo.nearest(scroll);
+        shape(front, poly);
+        if (ShelfGeometry.contains(poly, x, y)) return front;
         for (int i = 0; i < books.size(); i++) {
-            float left = spineLeft(i, w, centerX);
-            float grow = i == selected ? dp(SELECTED_GROW) : 0;
-            if (x >= left && x <= left + dp(SPINE_W)
-                    && y >= baseTop - grow && y <= baseBottom + grow) return i;
+            if (i == front) continue;
+            shape(i, poly);
+            if (ShelfGeometry.contains(poly, x, y)) return i;
         }
         return -1;
     }
 
-    /** Past the first or last book the shelf rubber-bands instead of sliding away. */
-    private float damp(float candidate) {
-        if (books.isEmpty()) return 0;
-        float stride = dp(STRIDE);
-        float max, min;
-        if (shortRow()) {
-            // A fully visible row has no scroll range of its own: bound the give symmetrically.
-            float limit = (books.size() - 1) * .5f * stride;
-            max = limit; min = -limit;
-        } else {
-            max = selected * stride;
-            min = -(books.size() - 1 - selected) * stride;
-        }
-        if (candidate > max) return max + (candidate - max) * .35f;
-        if (candidate < min) return min + (candidate - min) * .35f;
-        return candidate;
+    private boolean atStop() {
+        int index = geo.nearest(scroll);
+        return index >= 0 && Math.abs(scroll - geo.stop(index)) < .5f;
     }
 
-    /** Index of the spine nearest the centre slot for a given drag offset (projection allowed). */
-    private int nearestIndex(float dragOffset) {
-        if (books.isEmpty()) return -1;
-        float stride = dp(STRIDE);
-        float offset = dragOffset + rowShift(selected);
-        int best = selected;
-        float bestDistance = Math.abs(offset);
-        for (int i = 0; i < books.size(); i++) {
-            float distance = Math.abs(offset + (i - selected) * stride);
-            if (distance < bestDistance) { bestDistance = distance; best = i; }
-        }
-        return best;
+    /** Gear ratchet: every spine the row crosses ticks, and selection follows the nearest stop. */
+    private void trackSelection() {
+        int nearest = geo.nearest(scroll);
+        if (nearest < 0 || nearest == crossedIndex) return;
+        crossedIndex = nearest;
+        if (nearest != snapTarget) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+        select(nearest);
     }
 
     /**
-     * Slides the row onto {@code target}: the drag offset animates to the value that keeps the row in
-     * place when the selection commits there, and a small overshoot gives the ratchet its click.
-     * The selection is committed on landing, so cancelling mid-flight leaves the row where it was.
+     * Slides the row monotonically onto a stop. The selection follows the nearest stop while moving;
+     * the landing is exact, with no positional overshoot.
      */
-    private void snapTo(int target) {
+    private void settleTo(int target) {
         cancelSnap();
-        if (books.isEmpty()) { dragX = 0; invalidate(); return; }
+        if (books.isEmpty() || target < 0) { scroll = 0f; snapTarget = -1; invalidate(); return; }
         target = Math.max(0, Math.min(books.size() - 1, target));
-        // Landing offset: after committing `target` the row must not jump, so solve for the drag value.
-        float to = shortRow() ? 0f
-                : (selected - target) * dp(STRIDE) + rowShift(target) - rowShift(selected);
-        pendingSelection = target;
-        float distance = Math.abs(to - dragX);
-        if (distance < .5f) {
-            dragX = 0;
-            commitSelection();
-            invalidate();
-            return;
-        }
-        final ValueAnimator animator = ValueAnimator.ofFloat(dragX, to);
-        animator.setDuration(Math.min(280L, 160L + (long) (distance / dp(STRIDE) * 120f)));
-        animator.setInterpolator(snapEase);
-        crossedIndex = nearestIndex(dragX);
+        final int landing = target;
+        final float to = geo.stop(landing), from = scroll;
+        snapTarget = landing;
+        float distance = Math.abs(to - from);
+        if (distance < .5f) { land(landing); return; }
+        final ValueAnimator animator = ValueAnimator.ofFloat(from, to);
+        animator.setDuration(Math.min(320L, 170L + (long) (distance / dp(60) * 55f)));
+        animator.setInterpolator(settleEase);
         animator.addUpdateListener(a -> {
-            dragX = (float) a.getAnimatedValue();
-            // A fling that sails over other spines ticks once per spine; the landing tap is the last one.
-            int nearest = nearestIndex(dragX);
-            if (nearest != crossedIndex) {
-                crossedIndex = nearest;
-                if (nearest != pendingSelection) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-            }
+            if (snap != a) return;
+            scroll = (float) a.getAnimatedValue();
+            trackSelection();
             invalidate();
         });
         animator.addListener(new AnimatorListenerAdapter() {
             @Override public void onAnimationEnd(Animator animation) {
-                if (snap != animator) return;
+                if (snap != animator) return;   // cancelled or superseded: stale callback
                 snap = null;
-                dragX = 0;
-                commitSelection();
+                land(landing);
                 performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
             }
         });
@@ -486,32 +472,27 @@ final class ShelfView extends View {
         animator.start();
     }
 
-    private void commitSelection() {
-        int target = pendingSelection;
-        pendingSelection = -1;
-        if (target >= 0 && target < books.size() && target != selected) select(target);
+    private void land(int index) {
+        scroll = geo.stop(index);
+        snapTarget = -1;
+        crossedIndex = index;
+        select(index);
+        invalidate();
     }
 
     private void select(int index) {
-        if (index < 0 || index >= books.size()) return;
+        if (index < 0 || index >= books.size() || index == selected) return;
         selected = index;
         updateContentDescription();
         invalidate();
     }
 
-    /** Abandons a gesture without an opinion: still snaps onto the nearest book, never between two. */
+    /** Abandons a gesture without an opinion: still settles onto the nearest book, never between two. */
     private void absorbGesture() {
-        tracking = false; verticalIntent = false; closePull = 0;
+        tracking = false; closePull = 0;
+        gesture.cancel();
         releaseVelocity();
-        if (books.isEmpty()) { dragX = 0; cancelSnap(); invalidate(); return; }
-        snapTo(nearestIndex(dragX));
-    }
-
-    private void resetDrag() {
-        dragX = 0; closePull = 0;
-        pendingSelection = -1;
-        releaseVelocity();
-        cancelSnap();
+        settleTo(geo.nearest(scroll));
         invalidate();
     }
 
@@ -531,7 +512,8 @@ final class ShelfView extends View {
         if (books.isEmpty()) return false;
         int target = Math.max(0, Math.min(books.size() - 1, selected + delta));
         if (target == selected) return false;
-        select(target);
+        cancelSnap();
+        land(target);
         return true;
     }
 
@@ -561,6 +543,7 @@ final class ShelfView extends View {
         cancelSnap();
         releaseVelocity();
         tracking = false;
+        gesture.cancel();
         super.onDetachedFromWindow();
     }
 }

@@ -37,6 +37,9 @@ final class HomeSceneView extends View {
     private float flyT;
     private ValueAnimator flyAnim;
     private final float density;
+    // Spine recession (positive px): the back edge sits at (-depthX, -depthY) from the hinge.
+    private float depthX, depthY;
+    private final Path spinePath = new Path();
 
     HomeSceneView(Context context, Palette colors, Listener listener) {
         super(context); this.colors=colors; this.listener=listener;
@@ -73,6 +76,11 @@ final class HomeSceneView extends View {
             left=(w-dp(68)-coverW)*.5f;
             top=Math.max(dp(26),h*.12f);
         }
+        // Spine depth follows book length. The back edge recedes left and up along the shelf's depth
+        // vector; the cover slides right so a thicker spine widens instead of crowding the margin.
+        float depth=dp(SpineMetrics.homeDepthDp(SpineMetrics.normalized(bookData.readableChars)));
+        depthX=depth*ShelfGeometry.DEPTH_X; depthY=-depth*ShelfGeometry.DEPTH_Y;
+        left+=w>h?depthX:depthX*.5f;
         book.set(left,top,left+coverW,top+coverH);
     }
 
@@ -110,12 +118,13 @@ final class HomeSceneView extends View {
         page.set(lerp(book.left,dp(22),settle),lerp(book.top,dp(18),settle),
                 lerp(book.right,getWidth()-dp(22),settle),
                 lerp(book.bottom,getHeight()-dp(18),settle));
-        // Paper block sits under the turning cover only; the resting book shows no page-block thickness.
+        // The resting book's shadow comes from the spine silhouette; the page takes over as it opens.
+        float pageShadow=Math.min(1,progress*4);
+        int shadowBase=colors.dark?0x78000000:0x38665137;
         paint.setColor(colors.paper);
-        paint.setShadowLayer(dp(18),dp(3),dp(17),colors.dark?0x78000000:0x38665137);
-        temp.set(page); temp.offset(dp(3)*(1-progress),dp(4)*(1-progress));
-        c.drawRoundRect(temp,dp(5),dp(5),paint); paint.clearShadowLayer();
-        paint.setColor(colors.paper); c.drawRoundRect(page,dp(4),dp(4),paint);
+        if(pageShadow>0) paint.setShadowLayer(dp(18),dp(3),dp(17),
+                (Math.round((shadowBase>>>24)*pageShadow)<<24)|(shadowBase&0xffffff));
+        c.drawRoundRect(page,dp(4),dp(4),paint); paint.clearShadowLayer();
         if(progress>.08f) {
             int alpha=(int)(Math.min(1,progress*2)*130);
             paint.setColor((alpha<<24)|(colors.muted&0xffffff)); paint.setStrokeWidth(dp(1));
@@ -208,6 +217,7 @@ final class HomeSceneView extends View {
         target[2]=right; target[3]=book.top+dp(9)*(1-opening)-lift;
         target[4]=right; target[5]=book.bottom-dp(1)+lift;
         target[6]=hingeX; target[7]=book.bottom;
+        drawSpineBlock(c,remaining);
         matrix.setPolyToPoly(source,0,target,0,4);
         c.save(); c.concat(matrix);
         temp.set(0,0,artwork.getWidth(),artwork.getHeight());
@@ -219,6 +229,53 @@ final class HomeSceneView extends View {
         if(opening>0) { paint.setColor(((int)(opening*95)<<24)|0x19231d); c.drawRect(temp,paint); }
         paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(1.5f); paint.setColor(0x90ffffff);
         c.drawRoundRect(temp,w*.023f,w*.023f,paint); paint.setStyle(Paint.Style.FILL); c.restore();
+    }
+
+    /**
+     * Left spine face, top edge and resting shadow. Every vertex derives from the cover's
+     * {@code target} corners (hinge A/B, turned corners TR/BR) plus the depth vector, so spine,
+     * top edge, hinge and shadow cannot drift apart. Depth foreshortens as the cover turns.
+     */
+    private void drawSpineBlock(Canvas c,float k) {
+        float dx=depthX*k, dy=depthY*k;
+        float ax=target[0], ay=target[1], bx=target[6], by=target[7];
+        float trx=target[2], try_=target[3], brx=target[4], bry=target[5];
+        // Silhouette shadow: back-top, front-top corner, turned corners, bottom, back-bottom.
+        float fade=1-Math.min(1,progress*4);
+        if(fade>0) {
+            int base=colors.dark?0x78000000:0x38665137;
+            spinePath.reset();
+            spinePath.moveTo(ax-dx,ay-dy); spinePath.lineTo(trx-dx,try_-dy); spinePath.lineTo(trx,try_);
+            spinePath.lineTo(brx,bry); spinePath.lineTo(bx,by); spinePath.lineTo(bx-dx,by-dy); spinePath.close();
+            paint.setColor(colors.paper);
+            paint.setShadowLayer(dp(18),dp(3),dp(17),(Math.round((base>>>24)*fade)<<24)|(base&0xffffff));
+            c.drawPath(spinePath,paint); paint.clearShadowLayer();
+        }
+        int spine=blendColor(colors.ink,colors.paper,colors.dark?.62f:.74f);
+        // Top edge: parallelogram sharing A and TR with the cover.
+        spinePath.reset();
+        spinePath.moveTo(ax-dx,ay-dy); spinePath.lineTo(trx-dx,try_-dy);
+        spinePath.lineTo(trx,try_); spinePath.lineTo(ax,ay); spinePath.close();
+        paint.setColor(blendColor(spine,0xffffffff,colors.dark?.08f:.30f));
+        c.drawPath(spinePath,paint);
+        // Spine face: shares the hinge edge A-B with the cover.
+        spinePath.reset();
+        spinePath.moveTo(ax-dx,ay-dy); spinePath.lineTo(ax,ay);
+        spinePath.lineTo(bx,by); spinePath.lineTo(bx-dx,by-dy); spinePath.close();
+        paint.setColor(spine);
+        c.drawPath(spinePath,paint);
+        // Dark hinge groove along A-B and a faint highlight along the back edge.
+        paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(dp(1));
+        paint.setColor(0x33000000); c.drawLine(ax,ay,bx,by,paint);
+        paint.setColor(colors.dark?0x14ffffff:0x40ffffff); c.drawLine(ax-dx,ay-dy,bx-dx,by-dy,paint);
+        paint.setStyle(Paint.Style.FILL);
+    }
+
+    private static int blendColor(int from,int to,float t) {
+        int r=Math.round(((from>>16)&0xff)+(((to>>16)&0xff)-((from>>16)&0xff))*t);
+        int g=Math.round(((from>>8)&0xff)+(((to>>8)&0xff)-((from>>8)&0xff))*t);
+        int b=Math.round((from&0xff)+((to&0xff)-(from&0xff))*t);
+        return 0xff000000|(r<<16)|(g<<8)|b;
     }
 
     private void drawInformation(Canvas c) {
@@ -284,7 +341,10 @@ final class HomeSceneView extends View {
     @Override public boolean onTouchEvent(MotionEvent event) {
         int action=event.getActionMasked();
         if(action==MotionEvent.ACTION_DOWN) {
-            if(!book.contains(event.getX(),event.getY())) return false;
+            float x=event.getX(),y=event.getY();
+            boolean onSolid=x>=book.left-depthX && x<=book.right
+                    && y>=book.top-depthY && y<=book.bottom;
+            if(!onSolid) return false;
             listener.onGrab(); tracking=true; pointer=event.getPointerId(0);
             downX=event.getX(); downY=event.getY();
             gesture.begin(event.getX(),event.getY(),book.width(),progress);

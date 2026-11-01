@@ -60,12 +60,6 @@ final class TxtBook {
         return new TxtBook(title, author, buildText(lines, findReadingStart(lines)));
     }
 
-    /** Visible stack thickness in dp: grows quickly for short books, saturates for long ones; clamped to 8..34. */
-    static float thicknessDp(int readableChars) {
-        double fill = 1 - Math.exp(-Math.max(0, readableChars) / 150000.0);
-        return (float) Math.max(8, Math.min(34, 8 + 26 * fill));
-    }
-
     static String decode(byte[] data) {
         int n = data.length;
         if (n >= 2 && (data[0] & 0xff) == 0xFF && (data[1] & 0xff) == 0xFE) return new String(data, 2, n - 2, StandardCharsets.UTF_16LE);

@@ -7,7 +7,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 
 /**
- * TxtBook 的纯 Java 单元测试：解析、编码回退、元数据、前言剥离、书厚曲线。
+ * TxtBook 的纯 Java 单元测试：解析、编码回退、元数据与前言剥离。
  * 直接跑：java -cp <out> com.quietreader.app.TxtBookTest [current_book.txt 路径]
  * 无第三方依赖；失败时抛 AssertionError（退出码 1），全部通过时退出码 0。
  */
@@ -91,7 +91,6 @@ public final class TxtBookTest {
         preamble(fixture);
         tocRisk();
         longPreambleRisk();
-        thickness();
         emptyAndEdge();
         crlfAndNul();
         paragraphAndCount();
@@ -231,43 +230,6 @@ public final class TxtBookTest {
         check("长前言样本 正文仍包含真正正文", b.text.contains("真正的正文。"), "正文丢失");
         risk("长前言(>6000 字)应被剥离，正文应从「第一章 正文开始」进入", leaked,
                 "前言段落仍出现在正文开头=" + vis(b.text.substring(0, Math.min(60, b.text.length()))));
-    }
-
-    /** 书厚曲线：8..34dp 夹取、单调不减、短书增长快、长书饱和。 */
-    static void thickness() {
-        eq("thickness(0) = 8dp 下界", 8f, TxtBook.thicknessDp(0));
-        eq("thickness(-1) 夹到 8dp", 8f, TxtBook.thicknessDp(-1));
-        eq("thickness(-999999) 夹到 8dp", 8f, TxtBook.thicknessDp(-999999));
-        eq("thickness(Integer.MAX_VALUE) 夹到 34dp 上界", 34f, TxtBook.thicknessDp(Integer.MAX_VALUE));
-        check("thickness(1) 略大于下界", TxtBook.thicknessDp(1) > 8f && TxtBook.thicknessDp(1) < 8.01f,
-                "thickness(1)=" + TxtBook.thicknessDp(1));
-        check("thickness(150000) 约在中段 24dp 附近",
-                TxtBook.thicknessDp(150000) > 24f && TxtBook.thicknessDp(150000) < 25f,
-                "thickness(150000)=" + TxtBook.thicknessDp(150000));
-        check("短书增长快：thickness(10000) 已超过 9dp", TxtBook.thicknessDp(10000) > 9f,
-                "thickness(10000)=" + TxtBook.thicknessDp(10000));
-        check("长书饱和：thickness(2e6)-thickness(1e6) < 0.1dp",
-                TxtBook.thicknessDp(2000000) - TxtBook.thicknessDp(1000000) < 0.1f,
-                "差=" + (TxtBook.thicknessDp(2000000) - TxtBook.thicknessDp(1000000) + "dp"));
-        boolean monotonic = true, inRange = true;
-        float prev = -1f;
-        int[] extra = {0, 1, 2, 8, 100, 1000, 5000, 10000, 50000, 150000, 300000, 500000,
-                1000000, 2000000, 5000000, 10000000, 100000000, Integer.MAX_VALUE};
-        for (int v : extra) {
-            float t = TxtBook.thicknessDp(v);
-            if (t < prev) monotonic = false;
-            if (t < 8f || t > 34f) inRange = false;
-            prev = t;
-        }
-        prev = -1f;
-        for (int v = 0; v <= 3000000; v += 5000) {
-            float t = TxtBook.thicknessDp(v);
-            if (t < prev) monotonic = false;
-            if (t < 8f || t > 34f) inRange = false;
-            prev = t;
-        }
-        check("thickness 单调不减", monotonic, "采样点出现下降");
-        check("thickness 全部夹在 8..34dp", inRange, "采样点越界");
     }
 
     /** 空文本、纯空白、超长单行、error 兜底。 */
