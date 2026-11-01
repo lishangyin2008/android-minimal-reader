@@ -1,0 +1,11 @@
+.codex-attachments/
+.tools/
+.gradle/
+**/build/
+local.properties
+research/
+github-*.png
+*.jks
+*.keystore
+.idea/
+*.iml
