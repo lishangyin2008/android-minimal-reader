@@ -106,8 +106,8 @@ final class ReaderView extends View implements PaginationTask.Callback {
         contentHeight = Math.max(60 * density, h - contentTop - (landscape ? 18 : 30) * density);
         float candidateGutter = Math.max(18 * density, w * .04f);
         float candidateColumn = (contentWidth - candidateGutter) / 2f;
-        // Two columns only pay off when each column still holds a comfortable line (~16+ characters).
-        twoPage = landscape && candidateColumn >= 300 * density;
+        // Two columns only when each still holds a comfortable line and one column would be too wide.
+        twoPage = landscape && candidateColumn >= 280 * density && contentWidth > 480 * density;
         gutter = twoPage ? candidateGutter : 0f;
         columnWidth = twoPage ? candidateColumn : contentWidth;
         // Honour the system font scale up to 1.3x; beyond that small screens lose too many characters per line.

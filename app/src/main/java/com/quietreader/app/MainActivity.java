@@ -17,11 +17,16 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public final class MainActivity extends Activity implements HomeSceneView.Listener, ShelfView.Listener {
     private static final String KEY_READING = "reading";
     private static final String KEY_SHELF = "shelf";
+    private static final String KEY_BOOK = "book_id";
     private static final int REQUEST_IMPORT = 1001;
+    /** Import cap: a book bigger than this is refused before it is ever read into memory. */
+    private static final int MAX_IMPORT_BYTES = 16 * 1024 * 1024;
     /** Bundled sample books, registered into the library on first run. */
     private static final String[] SEED_BOOKS = {
             "current_book.txt",
@@ -44,6 +49,14 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
     private TxtBook currentText;
     private ValueAnimator animation;
     private boolean reading, shelfOpen, restoreShelf;
+    private long pendingBookId = -1;
+    private long restoreBookId = -1;
+    /** Serial, daemon: reading positions are written off the main thread. */
+    private final ExecutorService io = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "book-io");
+        thread.setDaemon(true);
+        return thread;
+    });
     private android.window.OnBackInvokedCallback backCallback;
     private final PathInterpolator ease = new PathInterpolator(.2f, .75f, .25f, 1);
 
@@ -61,7 +74,8 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
         root=new FrameLayout(this); root.setBackgroundColor(palette.background);
         stage=new FrameLayout(this); root.addView(stage,new FrameLayout.LayoutParams(-1,-1));
         root.setOnApplyWindowInsetsListener((view,insets)->{
-            if(reading) { view.setPadding(0,0,0,0); return insets; } // full-bleed reading
+            // Always honour the visible system insets: when the bars really are hidden they report 0,
+            // and when hiding is ignored (multi-window, some ROMs) the text stays clear of them.
             int left,top,right,bottom;
             if(Build.VERSION.SDK_INT>=30) {
                 android.graphics.Insets safe=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());
@@ -70,7 +84,8 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
             view.setPadding(left,top,right,bottom); return insets;
         });
         reader=new ReaderView(this,palette,(offset,fraction)->{
-            if(store!=null&&current!=null) store.savePosition(current.id,offset);
+            Book book=current;
+            if(store!=null&&book!=null) io.execute(()->store.savePosition(book.id,offset));
         });
         stage.addView(reader,new FrameLayout.LayoutParams(-1,-1));
         scene=new HomeSceneView(this,palette,this); stage.addView(scene,new FrameLayout.LayoutParams(-1,-1));
@@ -83,6 +98,7 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
         reading=saved!=null&&saved.getBoolean(KEY_READING,false);
         shelfOpen=false;
         restoreShelf=saved!=null&&saved.getBoolean(KEY_SHELF,false);
+        restoreBookId=saved==null?-1:saved.getLong(KEY_BOOK,-1);
         showCommittedState();
         loadLibrary();
         if(Build.VERSION.SDK_INT>=33) {
@@ -95,19 +111,41 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
 
     private void loadLibrary() {
         new Thread(() -> {
-            BookStore created=new BookStore(this);
-            created.seedFromAssets(SEED_BOOKS);
-            List<Book> list=created.list();
-            Book first=list.isEmpty()?null:list.get(0);
-            TxtBook text=first==null?TxtBook.error("书架还是空的"):parse(created,first);
+            BookStore created=null;
+            List<Book> list=new ArrayList<>();
+            Book first=null;
+            TxtBook text=TxtBook.error("请确认本地书籍文件可用");
+            try {
+                created=new BookStore(this);
+                created.seedFromAssets(SEED_BOOKS);
+                list=created.list();
+                if(!list.isEmpty()) {
+                    first=restoreBookId>=0?byId(list,restoreBookId):null;
+                    if(first==null) first=list.get(0);
+                    text=parse(created,first);
+                } else {
+                    text=TxtBook.error("书架还是空的");
+                }
+            } catch(Throwable storageTrouble) {
+                text=TxtBook.error("书架读取失败");
+            }
+            Book picked=first;
+            List<Book> catalogue=list;
+            BookStore opened=created;
+            TxtBook parsed=text;
             runOnUiThread(() -> {
                 if(isFinishing()||isDestroyed()) return;
-                store=created; books=list;
-                applyBook(first,text);
+                store=opened; books=catalogue;
+                applyBook(picked,parsed);
                 showCommittedState();
                 if(restoreShelf) { restoreShelf=false; openShelf(); }
             });
         },"load-library").start();
+    }
+
+    private static Book byId(List<Book> catalogue,long id) {
+        for(Book book:catalogue) if(book.id==id) return book;
+        return null;
     }
 
     private TxtBook parse(BookStore source,Book book) {
@@ -129,23 +167,45 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
     }
 
     private void openBook(Book target,boolean thenRead) {
+        pendingBookId=target.id;
+        // Remember where the spine sat on screen so the cover can be pulled out of the shelf.
+        android.graphics.RectF flyFrom=shelfOpen&&shelf!=null?shelf.spineBounds(target.id):null;
         closeShelf();
         if(target.id==(current==null?-1:current.id)&&currentText!=null) {
-            if(thenRead&&!reading) settle(true);
+            if(thenRead&&!reading) {
+                scene.setAlpha(1f);scene.setTranslationY(0);navigation.setVisibility(View.INVISIBLE);
+                if(flyFrom!=null&&!flyFrom.isEmpty())
+                    scene.flyInFrom(flyFrom,()->{ if(!reading&&!shelfOpen) settle(true); });
+                else settle(true);
+            }
             return;
         }
         if(store==null) return;
         new Thread(() -> {
-            byte[] bytes=store.read(target);
-            TxtBook parsed=bytes==null?null:TxtBook.parse(bytes,target.title);
+            TxtBook parsed=null;
+            try {
+                byte[] bytes=store.read(target);
+                if(bytes!=null) parsed=TxtBook.parse(bytes,target.title);
+            } catch(Throwable unreadable) {
+                parsed=null;
+            }
+            TxtBook result=parsed;
             runOnUiThread(() -> {
                 if(isFinishing()||isDestroyed()) return;
-                if(parsed==null) { toast("这本书打不开了"); return; }
-                store.touch(target.id);
+                if(target.id!=pendingBookId) return; // a later tap already won
+                if(result==null) { toast("这本书打不开了"); return; }
                 List<Book> refreshed=store.list();
                 if(!refreshed.isEmpty()) books=refreshed;
-                applyBook(target,parsed);
-                if(thenRead&&!reading) settle(true);
+                applyBook(target,result);
+                io.execute(()->store.touch(target.id));
+                if(thenRead&&!reading) {
+                    scene.setAlpha(1f);scene.setTranslationY(0);
+                    navigation.setVisibility(View.INVISIBLE);
+                    if(flyFrom!=null&&!flyFrom.isEmpty()) {
+                        // Spine flies up into the home position, then the cover turns to open the book.
+                        scene.flyInFrom(flyFrom,()->{ if(!reading&&!shelfOpen) settle(true); });
+                    } else settle(true);
+                }
             });
         },"open-book").start();
     }
@@ -174,18 +234,54 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
         Uri uri=data.getData();
         String name=displayName(uri);
         new Thread(() -> {
-            byte[] bytes=readBytes(uri);
-            Book added=(bytes==null||store==null)?null:store.add(name,bytes);
-            TxtBook text=added==null?null:TxtBook.parse(bytes,added.title);
+            Book added=null; TxtBook parsed=null; String failure=null;
+            try {
+                long size=sizeOf(uri);
+                if(size>MAX_IMPORT_BYTES) {
+                    failure="文件太大，暂时只支持 16MB 以内的 TXT";
+                } else {
+                    byte[] bytes=readBytes(uri);
+                    if(bytes==null) failure="这个文件读不出来";
+                    else if(bytes.length>MAX_IMPORT_BYTES) failure="文件太大，暂时只支持 16MB 以内的 TXT";
+                    else if(!looksLikeText(bytes)) failure="这看起来不是文本文件，暂时只支持 TXT";
+                    else {
+                        added=store==null?null:store.add(name,bytes);
+                        if(added==null) failure="导入失败，或者这本书已经在书架里了";
+                        else parsed=TxtBook.parse(bytes,added.title);
+                    }
+                }
+            } catch(Throwable trouble) {
+                failure="导入失败";
+            }
+            Book resultBook=added; TxtBook resultText=parsed; String message=failure;
             runOnUiThread(() -> {
                 if(isFinishing()||isDestroyed()) return;
-                if(added==null) { toast("导入失败，或者这本书已经在书架里了"); return; }
+                if(resultBook==null) { toast(message==null?"导入失败":message); return; }
                 books=store.list();
-                store.touch(added.id);
-                applyBook(added,text); // show the new book on the home cover right away
-                toast("已导入《"+added.title+"》");
+                io.execute(()->store.touch(resultBook.id));
+                // Never yank the book out from under an active reading session or an open shelf.
+                if(!reading&&!shelfOpen&&resultText!=null) applyBook(resultBook,resultText);
+                else shelf.setBooks(books,current==null?-1:current.id);
+                toast("已导入《"+resultBook.title+"》");
             });
         },"import-book").start();
+    }
+
+    /** Size in bytes from the provider, or -1 when unknown. */
+    private long sizeOf(Uri uri) {
+        try(android.os.ParcelFileDescriptor descriptor=getContentResolver().openFileDescriptor(uri,"r")) {
+            return descriptor==null?-1:descriptor.getStatSize();
+        } catch(Throwable unknown) { return -1; }
+    }
+
+    /** Cheap check that keeps images, PDFs and other binaries from becoming garbled books. */
+    private static boolean looksLikeText(byte[] data) {
+        int sample=Math.min(data.length,4096), bad=0;
+        for(int i=0;i<sample;i++) {
+            int value=data[i]&0xff;
+            if(value==0||value<0x09||(value>0x0d&&value<0x20)) bad++;
+        }
+        return sample>0&&bad*100<sample; // under 1% control bytes
     }
 
     private String displayName(Uri uri) {
@@ -208,9 +304,12 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
             ByteArrayOutputStream output=new ByteArrayOutputStream(262144);
             byte[] buffer=new byte[16_384];
             int count;
-            while((count=input.read(buffer))!=-1) output.write(buffer,0,count);
+            while((count=input.read(buffer))!=-1) {
+                output.write(buffer,0,count);
+                if(output.size()>MAX_IMPORT_BYTES) return null; // never grow past the cap
+            }
             return output.toByteArray();
-        } catch(Exception error) { return null; }
+        } catch(Throwable error) { return null; }
     }
 
     // ---------------------------------------------------------------- chrome
@@ -245,10 +344,14 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
         if(shelfOpen||reading) return;
         shelfOpen=true;
         shelf.setVisibility(View.VISIBLE);
+        shelf.setEnabled(true);
         shelf.setAlpha(0f);shelf.setTranslationY(dp(200));
         shelf.onShown();
-        shelf.animate().alpha(1f).translationY(0).setDuration(260).setInterpolator(ease).start();
-        scene.animate().alpha(0f).translationY(-dp(60)).setDuration(240).setInterpolator(ease).start();
+        shelf.animate().alpha(1f).translationY(0).setDuration(300)
+                .setInterpolator(new android.view.animation.OvershootInterpolator(.55f)).start();
+        scene.animate().alpha(0f).translationY(-dp(60)).scaleX(.985f).scaleY(.985f)
+                .setDuration(240).setInterpolator(ease).start();
+        navigation.animate().cancel();
         navigation.animate().alpha(0f).setDuration(160)
                 .withEndAction(()->navigation.setVisibility(View.INVISIBLE)).start();
         scene.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
@@ -258,9 +361,13 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
     private void closeShelf() {
         if(!shelfOpen) return;
         shelfOpen=false;
-        shelf.animate().alpha(0f).translationY(dp(160)).setDuration(200).setInterpolator(ease)
+        shelf.setEnabled(false); // no taps while the shelf is sliding away
+        shelf.animate().alpha(0f).translationY(dp(160)).setDuration(190)
+                .setInterpolator(new android.view.animation.AccelerateInterpolator())
                 .withEndAction(()->shelf.setVisibility(View.GONE)).start();
-        scene.animate().alpha(1f).translationY(0).setDuration(240).setInterpolator(ease).start();
+        scene.animate().alpha(1f).translationY(0).scaleX(1f).scaleY(1f)
+                .setDuration(240).setInterpolator(ease).start();
+        navigation.animate().cancel();
         navigation.setVisibility(View.VISIBLE);
         navigation.animate().alpha(1f).setDuration(220).start();
         scene.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
@@ -316,12 +423,23 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
         animation.start();
     }
     private void showCommittedState() {
+        if(shelfOpen) { // the shelf owns the surface: home, reader and chrome stay out of its way
+            scene.setProgress(0);scene.setAlpha(0);scene.setVisibility(View.INVISIBLE);
+            navigation.setVisibility(View.INVISIBLE);
+            reader.setVisibility(View.INVISIBLE);reader.setEnabled(false);
+            reader.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            scene.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            shelf.setVisibility(View.VISIBLE);shelf.setAlpha(1);shelf.setTranslationY(0);
+            shelf.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+            applySystemUi();
+            return;
+        }
         scene.setProgress(reading?1:0);scene.setAlpha(1);scene.setTranslationY(0);scene.setVisibility(reading?View.GONE:View.VISIBLE);
         navigation.setAlpha(1);navigation.setTranslationX(0);navigation.setVisibility(reading?View.GONE:View.VISIBLE);
         reader.setVisibility(reading?View.VISIBLE:View.INVISIBLE);reader.setAlpha(1);reader.setTranslationX(0);reader.setEnabled(reading);
         reader.setImportantForAccessibility(reading?View.IMPORTANT_FOR_ACCESSIBILITY_AUTO:View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         scene.setImportantForAccessibility(reading?View.IMPORTANT_FOR_ACCESSIBILITY_NO:View.IMPORTANT_FOR_ACCESSIBILITY_YES);
-        if(!shelfOpen) shelf.setVisibility(View.GONE);
+        shelf.setVisibility(View.GONE);
         applySystemUi();
     }
     private void stopAnimation(){if(animation!=null){ValueAnimator old=animation;animation=null;old.cancel();}}
@@ -360,7 +478,10 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
     // ---------------------------------------------------------------- lifecycle
 
     private void goBack(){
-        if(reading||scene.getProgress()>0||animation!=null) {
+        if(scene!=null&&scene.isFlying()) {
+            scene.cancelFly();
+            reading=false;showCommittedState();
+        } else if(reading||scene.getProgress()>0||animation!=null) {
             stopAnimation();scene.cancelGesture();reading=false;showCommittedState();refreshReadingFraction();
         } else if(shelfOpen) {
             closeShelf();
@@ -370,7 +491,10 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
     @Override protected void onPause(){
         super.onPause();
         stopAnimation();scene.cancelGesture();
-        if(reading&&store!=null&&current!=null) store.savePosition(current.id,reader.getOffset());
+        if(reading&&store!=null&&current!=null) {
+            Book book=current; int offset=reader.getOffset();
+            io.execute(()->store.savePosition(book.id,offset));
+        }
         showCommittedState();
         refreshReadingFraction();
     }
@@ -381,6 +505,7 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
     @Override protected void onSaveInstanceState(Bundle state){
         state.putBoolean(KEY_READING,reading);
         state.putBoolean(KEY_SHELF,shelfOpen);
+        state.putLong(KEY_BOOK,current==null?-1:current.id);
         super.onSaveInstanceState(state);
     }
     @Override protected void onDestroy(){

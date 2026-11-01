@@ -1,9 +1,14 @@
 package com.quietreader.app;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.*;
 import android.view.*;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.animation.OvershootInterpolator;
+import android.view.animation.PathInterpolator;
 
 /** Native scene: cached cover artwork, independent paper block and hinged cover. */
 @android.annotation.SuppressLint("ViewConstructor") // Programmatic scene requires palette and interaction owner.
@@ -26,6 +31,11 @@ final class HomeSceneView extends View {
     private float readingFraction;
     private float downX, downY;
     private boolean tracking;
+    // "Pull the book out of the shelf" transition: a spine rect grows into the home cover.
+    private final RectF flyFrom = new RectF();
+    private boolean flying;
+    private float flyT;
+    private ValueAnimator flyAnim;
     private final float density;
 
     HomeSceneView(Context context, Palette colors, Listener listener) {
@@ -95,6 +105,7 @@ final class HomeSceneView extends View {
     @Override protected void onDraw(Canvas c) {
         c.drawColor(colors.background);
         drawAtmosphere(c);
+        if(flying) { drawFlyingCover(c); return; }
         float settle=smooth(Math.min(1,progress/.88f));
         page.set(lerp(book.left,dp(22),settle),lerp(book.top,dp(18),settle),
                 lerp(book.right,getWidth()-dp(22),settle),
@@ -118,6 +129,69 @@ final class HomeSceneView extends View {
             c.saveLayerAlpha(0,0,getWidth(),getHeight(),(int)(255*(1-Math.min(1,progress*1.8f))));
             drawInformation(c); c.restore();
         }
+    }
+
+    /** Pulls the cover out of a shelf spine into the home position, then runs the caller's action. */
+    void flyInFrom(android.graphics.RectF from,Runnable onEnd) {
+        stopFly();
+        if(from==null||from.isEmpty()) { if(onEnd!=null) onEnd.run(); return; }
+        flyFrom.set(from);
+        flying=true; flyT=0f;
+        flyAnim=ValueAnimator.ofFloat(0f,1f);
+        flyAnim.setDuration(430);
+        flyAnim.setInterpolator(new PathInterpolator(.16f,.84f,.24f,1));
+        flyAnim.addUpdateListener(a->{ flyT=(float)a.getAnimatedValue(); invalidate(); });
+        flyAnim.addListener(new AnimatorListenerAdapter(){
+            private boolean canceled;
+            @Override public void onAnimationCancel(Animator a){canceled=true;}
+            @Override public void onAnimationEnd(Animator a){
+                flyAnim=null; flying=false;
+                if(!canceled&&onEnd!=null) onEnd.run();
+            }
+        });
+        flyAnim.start();
+    }
+
+    private void stopFly() {
+        if(flyAnim!=null) { ValueAnimator old=flyAnim; flyAnim=null; old.cancel(); }
+        flying=false;
+    }
+
+    /** True while the shelf-to-home flight is running. */
+    boolean isFlying() { return flying; }
+
+    /** Aborts the flight and hands the surface back to the normal home drawing. */
+    void cancelFly() {
+        stopFly();
+        invalidate();
+    }
+
+    /** Draws the cover stretched between the shelf spine and its home rect, with a small arc and shadow. */
+    private void drawFlyingCover(Canvas c) {
+        float t=smooth(flyT);
+        float arc=(float)Math.sin(t*Math.PI)*dp(30);
+        temp.set(
+                lerp(flyFrom.left,book.left,t),
+                lerp(flyFrom.top,book.top,t)-arc,
+                lerp(flyFrom.right,book.right,t),
+                lerp(flyFrom.bottom,book.bottom,t)-arc);
+        float radius=Math.min(temp.width(),temp.height())*.06f;
+        path.reset(); path.addRoundRect(temp,radius,radius,Path.Direction.CW);
+        paint.setColor(0x00000000);
+        paint.setShadowLayer(dp(24),dp(2),dp(14),colors.dark?0x88000000:0x40665137);
+        c.drawPath(path,paint); paint.clearShadowLayer();
+        // The artwork stretches from a narrow spine into the full cover: the book sliding out of the shelf.
+        c.save(); c.clipPath(path);
+        source[0]=0; source[1]=0; source[2]=artwork.getWidth(); source[3]=0;
+        source[4]=artwork.getWidth(); source[5]=artwork.getHeight(); source[6]=0; source[7]=artwork.getHeight();
+        target[0]=temp.left; target[1]=temp.top; target[2]=temp.right; target[3]=temp.top;
+        target[4]=temp.right; target[5]=temp.bottom; target[6]=temp.left; target[7]=temp.bottom;
+        matrix.setPolyToPoly(source,0,target,0,4);
+        c.concat(matrix);
+        paint.setColor(Color.WHITE); c.drawBitmap(artwork,0,0,paint);
+        c.restore();
+        paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(dp(1)); paint.setColor(0x66ffffff);
+        c.drawRoundRect(temp,radius,radius,paint); paint.setStyle(Paint.Style.FILL);
     }
 
     private void drawCover(Canvas c) {
@@ -153,6 +227,8 @@ final class HomeSceneView extends View {
         float y=wide?book.top+dp(96):book.bottom+dp(40);
         float width=wide?getWidth()-left-dp(78):book.width()-dp(24);
         if(width<dp(120)) return; // split-screen sliver: a text column there would be unreadable, so draw none
+        float space=getHeight()-y;
+        boolean compact=space<dp(wide?200:190); // short screens keep the essentials and drop the quote
         paint.setColor(colors.ink); paint.setTypeface(Typeface.create("serif",Typeface.NORMAL));
         float titleSize=dp(wide?30:29), minTitle=dp(wide?18:19);
         paint.setTextSize(titleSize);
@@ -161,19 +237,24 @@ final class HomeSceneView extends View {
         }
         c.drawText(fit(bookData.title,width),left,y,paint);
         paint.setTypeface(Typeface.create("sans-serif",Typeface.NORMAL)); paint.setTextSize(dp(wide?14:13)); paint.setColor(colors.muted);
-        c.drawText(fit(bookData.author,width),left,y+dp(wide?34:29),paint);
+        c.drawText(fit(bookData.author,width),left,y+dp(wide?34:(compact?24:29)),paint);
         // Quiet reading progress: a hairline track with a filled portion, no bar chrome.
-        float barY=y+dp(wide?62:49), barW=Math.min(width,Math.max(dp(40),wide?dp(300):width));
+        float barY=y+dp(wide?62:(compact?42:49)), barW=Math.min(width,Math.max(dp(40),wide?dp(300):width));
         float fraction=readingFraction;
         paint.setColor(colors.dark?0xff353e37:0xffdeddd3);
         temp.set(left,barY,left+barW,barY+dp(2)); c.drawRoundRect(temp,dp(1),dp(1),paint);
         paint.setColor(colors.ink);
         temp.set(left,barY,left+Math.max(dp(2),barW*fraction),barY+dp(2)); c.drawRoundRect(temp,dp(1),dp(1),paint);
         paint.setTextSize(dp(11)); paint.setColor(colors.muted);
-        c.drawText((fraction>0?"已读 "+Math.round(fraction*100)+"%  ·  ":"")+bookData.readableChars+" 字",left,barY+dp(22),paint);
-        float quoteY=barY+dp(wide?74:58);
-        // Both the quote and the hint must fit: the guard has to cover the hint line and its descent.
-        if(quoteY+dp(wide?50:54)<getHeight()) {
+        c.drawText((fraction>0?"已读 "+Math.round(fraction*100)+"%  ·  ":"")+bookData.readableChars+" 字",
+                left,barY+dp(compact?16:22),paint);
+        float quoteY=barY+dp(wide?74:(compact?40:58));
+        if(compact) {
+            if(quoteY+dp(16)<getHeight()) {
+                paint.setTypeface(Typeface.create("sans-serif",Typeface.NORMAL)); paint.setTextSize(dp(10));
+                c.drawText(fit("←  左滑书封，开始阅读",width),left,quoteY,paint);
+            }
+        } else if(quoteY+dp(wide?50:54)<getHeight()) {
             paint.setTypeface(Typeface.create("serif",Typeface.NORMAL)); paint.setTextSize(dp(13));
             c.drawText(fit("“ 风经过窗边，日子慢了下来。 ”",width),left,quoteY,paint);
             paint.setTypeface(Typeface.create("sans-serif",Typeface.NORMAL)); paint.setTextSize(dp(10));
