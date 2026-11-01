@@ -2,7 +2,9 @@ package com.quietreader.app;
 
 import android.content.Context;
 import android.graphics.Canvas;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
+import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.text.TextPaint;
@@ -48,6 +50,9 @@ final class ReaderView extends View implements PaginationTask.Callback {
     private float downX, downY;
     private boolean tracking;
     private boolean chromeVisible;    // page indicator is hidden by default; middle tap toggles it
+    private boolean twoPage;          // landscape shows two columns like an open book
+    private float columnWidth, gutter;
+    private final Paint foldPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     ReaderView(Context context, Palette colors, Listener listener) {
         super(context); this.colors = colors; this.listener = listener;
@@ -95,14 +100,17 @@ final class ReaderView extends View implements PaginationTask.Callback {
         footerBaseline = h - 16 * density;
         contentWidth = Math.max(40 * density, w - 2 * padX);
         contentHeight = Math.max(60 * density, h - contentTop - 30 * density);
+        twoPage = w > h;
+        gutter = twoPage ? Math.max(18 * density, w * .04f) : 0f;
+        columnWidth = twoPage ? (contentWidth - gutter) / 2f : contentWidth;
         body.setTextSize(18 * scaledDensity);
         Paint.FontMetrics fm = body.getFontMetrics();
         float lineHeight = (fm.descent - fm.ascent) + 6 * density;
         float baseline = -fm.ascent + 3 * density;
         float gap = 7 * density;
-        pageLayout = new PageLayout(body, contentWidth, contentHeight, lineHeight, gap, baseline);
+        pageLayout = new PageLayout(body, columnWidth, contentHeight, lineHeight, gap, baseline);
         // The worker owns a private Paint: Paint is not safe to measure from two threads at once.
-        PageLayout worker = new PageLayout(new TextPaint(body), contentWidth, contentHeight, lineHeight, gap, baseline);
+        PageLayout worker = new PageLayout(new TextPaint(body), columnWidth, contentHeight, lineHeight, gap, baseline);
         PAGINATOR.execute(new PaginationTask(text, worker, anchor, generation, mine, this));
         invalidate();
     }
@@ -110,8 +118,15 @@ final class ReaderView extends View implements PaginationTask.Callback {
     @Override public void onPages(int[] starts, int count, boolean complete) {
         pageStarts = starts; pageCount = count; this.complete = complete;
         page = pageContaining(anchor);
+        if (twoPage) page -= page % 2; // a spread always starts on an even page
         showPage();
     }
+
+    private int spreadOf(int pageIndex) { return twoPage ? pageIndex / 2 : pageIndex; }
+
+    private int spreadCount() { return twoPage ? (pageCount + 1) / 2 : pageCount; }
+
+    private int pageOfSpread(int spread) { return twoPage ? spread * 2 : spread; }
 
     /** Index of the last page whose start is at or before {@code offset}. */
     private int pageContaining(int offset) {
@@ -126,13 +141,18 @@ final class ReaderView extends View implements PaginationTask.Callback {
     private void showPage() {
         if (pageLayout == null || pageCount == 0) return;
         pageLayout.layout(text, pageStarts[page]);
-        int end = pageLayout.count > 0 ? pageLayout.ends[pageLayout.count - 1] : pageStarts[page];
+        int end = pageLayout.pageEnd;
+        if (twoPage && page + 1 < pageCount) {
+            pageLayout.layout(text, pageStarts[page + 1]);
+            end = pageLayout.pageEnd;
+        }
         setContentDescription(text.substring(pageStarts[page], Math.max(pageStarts[page], end)));
         invalidate();
     }
 
-    boolean goTo(int target) {
-        if (target < 0 || target >= pageCount || target == page) return false;
+    boolean goTo(int targetSpread) {
+        int target = pageOfSpread(targetSpread);
+        if (targetSpread < 0 || targetSpread >= spreadCount() || target == page) return false;
         page = target; anchor = pageStarts[page];
         showPage();
         listener.onPositionChanged(anchor, getFraction());
@@ -146,14 +166,37 @@ final class ReaderView extends View implements PaginationTask.Callback {
             c.drawText("正在排版…", getWidth() / 2f, footerBaseline, chrome);
             return;
         }
-        for (int i = 0; i < pageLayout.count; i++) {
-            c.drawText(text, pageLayout.starts[i], pageLayout.ends[i], padX, contentTop + pageLayout.baselines[i], body);
+        drawColumn(c, page, padX);
+        if (twoPage && page + 1 < pageCount) {
+            drawColumn(c, page + 1, padX + columnWidth + gutter);
+            drawFold(c);
         }
         if (chromeVisible) {
-            String indicator = (page + 1) + (complete ? " / " + pageCount : "")
-                    + "  ·  " + Math.round(getFraction() * 100) + "%";
-            c.drawText(indicator, getWidth() / 2f, footerBaseline, chrome);
+            String indicator = twoPage && page + 1 < pageCount
+                    ? (page + 1) + "–" + (page + 2) + " / " + pageCount
+                    : (page + 1) + " / " + pageCount;
+            c.drawText(indicator + "  ·  " + Math.round(getFraction() * 100) + "%",
+                    getWidth() / 2f, footerBaseline, chrome);
         }
+    }
+
+    private void drawColumn(Canvas c, int pageIndex, float x) {
+        pageLayout.layout(text, pageStarts[pageIndex]);
+        for (int i = 0; i < pageLayout.count; i++) {
+            c.drawText(text, pageLayout.starts[i], pageLayout.ends[i], x,
+                    contentTop + pageLayout.baselines[i], body);
+        }
+    }
+
+    /** Soft fold down the middle of an open book, so the two columns read as facing pages. */
+    private void drawFold(Canvas c) {
+        float foldX = padX + columnWidth + gutter * .5f;
+        float half = gutter * .5f;
+        foldPaint.setShader(new LinearGradient(foldX - half, 0, foldX + half, 0,
+                new int[]{0x00000000, colors.dark ? 0x2e000000 : 0x1f5a4a35, 0x00000000},
+                new float[]{0f, .5f, 1f}, Shader.TileMode.CLAMP));
+        c.drawRect(foldX - half, contentTop, foldX + half, contentTop + contentHeight, foldPaint);
+        foldPaint.setShader(null);
     }
 
     @android.annotation.SuppressLint("ClickableViewAccessibility") // Taps and swipes are mirrored by accessibility scroll actions.
@@ -169,11 +212,12 @@ final class ReaderView extends View implements PaginationTask.Callback {
                 tracking = false;
                 float dx = event.getX() - downX, dy = event.getY() - downY;
                 if (Math.abs(dx) > touchSlop * 3 && Math.abs(dx) > Math.abs(dy) * 1.3f) {
-                    goTo(page + (dx < 0 ? 1 : -1));
+                    chromeVisible = false;
+                    goTo(spreadOf(page) + (dx < 0 ? 1 : -1));
                 } else if (Math.max(Math.abs(dx), Math.abs(dy)) <= touchSlop) {
                     float x = event.getX() / Math.max(1, getWidth());
-                    if (x < .35f) { chromeVisible = false; goTo(page - 1); }
-                    else if (x > .65f) { chromeVisible = false; goTo(page + 1); }
+                    if (x < .35f) { chromeVisible = false; goTo(spreadOf(page) - 1); }
+                    else if (x > .65f) { chromeVisible = false; goTo(spreadOf(page) + 1); }
                     else { chromeVisible = !chromeVisible; invalidate(); }
                     performClick();
                 }
@@ -192,8 +236,8 @@ final class ReaderView extends View implements PaginationTask.Callback {
     }
 
     @Override public boolean performAccessibilityAction(int action, Bundle arguments) {
-        if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) return goTo(page + 1);
-        if (action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) return goTo(page - 1);
+        if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) return goTo(spreadOf(page) + 1);
+        if (action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) return goTo(spreadOf(page) - 1);
         return super.performAccessibilityAction(action, arguments);
     }
 }

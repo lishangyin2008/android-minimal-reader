@@ -73,6 +73,31 @@ final class CoverArt {
         p.setColor(0xff6f8074); p.setTextSize(7); p.setTextAlign(Paint.Align.CENTER);
         c.drawText(author,150,417,p);
         c.drawText("把日子，读得慢一些",150,429,p); p.setTextAlign(Paint.Align.LEFT);
+        drawSpine(c,title);
+        c.restore();
+    }
+
+    /** Spine strip baked into the cover artwork: shading, a crease, and the title stacked vertically. */
+    private void drawSpine(Canvas c,String title) {
+        final float w=36f;
+        c.save();
+        c.clipRect(0,0,w,440);
+        p.setShader(new LinearGradient(0,0,w,0,
+                new int[]{0x24ffffff,0x0affffff,0x12000000,0x3d000000},
+                new float[]{0f,.30f,.62f,1f},Shader.TileMode.CLAMP));
+        c.drawRect(0,0,w,440,p); p.setShader(null);
+        p.setColor(0x33000000); p.setStrokeWidth(.8f); c.drawLine(w-.6f,0,w-.6f,440,p);
+        p.setColor(0x40ffffff); c.drawLine(w-1.6f,0,w-1.6f,440,p);
+        int n=title.length();
+        if(n>0) {
+            float step=Math.min(19f,(440f-72f)/n);
+            float size=Math.max(8f,Math.min(16f,step*.84f));
+            p.setTypeface(Typeface.create("serif",Typeface.NORMAL));
+            p.setTextSize(size); p.setColor(0xff33403a); p.setTextAlign(Paint.Align.CENTER);
+            float top=(440f-step*n)/2f;
+            for(int i=0;i<n;i++) c.drawText(title.substring(i,i+1),w*.5f,top+step*i+step*.8f,p);
+            p.setTextAlign(Paint.Align.LEFT);
+        }
         c.restore();
     }
 

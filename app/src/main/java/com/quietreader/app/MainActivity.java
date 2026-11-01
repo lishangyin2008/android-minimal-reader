@@ -97,6 +97,14 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
         readingStore=new ReadingStore(this,loaded.text);
         scene.setBook(loaded);
         reader.setBook(loaded.title,loaded.text,readingStore.load(loaded.text.length()));
+        refreshReadingFraction();
+    }
+
+    /** Home shows a quiet progress line, so it needs the same logical position the reader keeps. */
+    private void refreshReadingFraction() {
+        if(scene==null) return;
+        scene.setReadingFraction(book==null||book.text.isEmpty()?0
+                :(float)reader.getOffset()/book.text.length());
     }
 
     private LinearLayout createNavigation() {
@@ -171,7 +179,7 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
     }
     private void stopAnimation(){if(animation!=null){ValueAnimator old=animation;animation=null;old.cancel();}}
     private void goBack(){
-        if(reading || scene.getProgress()>0 || animation!=null){stopAnimation();scene.cancelGesture();reading=false;showCommittedState();}
+        if(reading || scene.getProgress()>0 || animation!=null){stopAnimation();scene.cancelGesture();reading=false;showCommittedState();refreshReadingFraction();}
         else finish();
     }
     @Override public void onBackPressed(){goBack();}
@@ -180,6 +188,7 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
         stopAnimation();scene.cancelGesture();
         if(reading&&readingStore!=null) readingStore.save(reader.getOffset());
         showCommittedState();
+        refreshReadingFraction();
     }
     @Override protected void onSaveInstanceState(Bundle state){
         state.putBoolean(KEY_READING,reading);
