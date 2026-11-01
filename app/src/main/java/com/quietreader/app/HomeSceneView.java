@@ -11,10 +11,10 @@ final class HomeSceneView extends View {
     interface Listener { void onGrab(); void onDrag(float progress); void onRelease(boolean open); void onOpen(); }
     private final Palette colors;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-    private final Path path = new Path();
+    private final Path path = new Path(), spinePath = new Path();
     private final Matrix matrix = new Matrix();
     private final float[] source = new float[8], target = new float[8];
-    private final RectF book = new RectF(), page = new RectF(), temp = new RectF();
+    private final RectF book = new RectF(), page = new RectF(), temp = new RectF(), spine = new RectF();
     private final OpenBookGesture gesture;
     private final Listener listener;
     private TxtBook bookData = new TxtBook("正在读取","本地 TXT","");
@@ -40,16 +40,23 @@ final class HomeSceneView extends View {
     float navY() { return Math.max(dp(32), book.top+dp(20)); }
 
     @Override protected void onSizeChanged(int w,int h,int oldw,int oldh) {
-        float coverH=Math.min(h*.57f,(w-dp(112))*1.46f);
-        coverH=Math.max(dp(100),coverH);
-        float coverW=coverH/1.46f;
-        float left=(w-dp(68)-coverW)*.5f;
-        float top=Math.max(dp(26),h*.12f);
-        if(w>h) { top=dp(18); left=dp(42); coverH=h-dp(80); coverW=coverH/1.46f; }
-        book.set(left,top,left+coverW,top+coverH);
+        layoutBook(w,h);
         recreateArtwork();
         atmosphere=new RadialGradient(w*.34f,h*.26f,w,colors.dark?0xff30362e:0xfffffcf4,colors.background,Shader.TileMode.CLAMP);
         coverShading=new LinearGradient(0,0,artwork.getWidth()*.13f,0,new int[]{0x504a4439,0x05ffffff,0x28918b7a,0x00ffffff},new float[]{0,.32f,.55f,1},Shader.TileMode.CLAMP);
+    }
+
+    /** Cover rect, shifted right just enough to leave room for the spine band on its left. */
+    private void layoutBook(int w,int h) {
+        float thickness=dp(TxtBook.thicknessDp(bookData.readableChars));
+        float coverH=Math.min(h*.57f,(w-dp(112))*1.46f);
+        coverH=Math.max(dp(100),coverH);
+        float coverW=coverH/1.46f;
+        float left=(w-dp(68)-coverW)*.5f+thickness*.5f;
+        float top=Math.max(dp(26),h*.12f);
+        if(w>h) { top=dp(18); left=dp(42)+thickness*.5f; coverH=h-dp(80); coverW=coverH/1.46f; }
+        left=Math.max(left,thickness+dp(6));
+        book.set(left,top,left+coverW,top+coverH);
     }
 
     private void recreateArtwork() {
@@ -66,6 +73,7 @@ final class HomeSceneView extends View {
     String bookTitle() { return bookData.title; }
     void setBook(TxtBook source) {
         bookData=source;
+        layoutBook(getWidth(),getHeight());
         recreateArtwork();
         updateContentDescription();
         requestLayout();
@@ -91,8 +99,9 @@ final class HomeSceneView extends View {
         temp.set(page); temp.offset((thickness*.2f+dp(3))*(1-progress),dp(4)*(1-progress));
         c.drawRoundRect(temp,dp(5),dp(5),paint); paint.clearShadowLayer();
         paint.setColor(colors.paper); c.drawRoundRect(page,dp(4),dp(4),paint);
+        // Page block on the right: only a couple of edge lines, a hint of paper rather than a countable stack.
         paint.setColor(colors.dark?0xff5b6158:0xffdad7c9); paint.setStrokeWidth(dp(.6f));
-        int layers=Math.max(4,Math.round(TxtBook.thicknessDp(bookData.readableChars)/3f));
+        int layers=thickness>dp(22)?3:2;
         for(int i=1;i<=layers;i++) {
             float edge=page.right-thickness+thickness*i/(layers+1f);
             c.drawLine(edge,page.top+dp(8),edge,page.bottom-dp(5),paint);
@@ -105,11 +114,43 @@ final class HomeSceneView extends View {
                 if(y<page.bottom-dp(20)) c.drawLine(page.left+dp(24),y,page.right-dp(i%4==3?70:24),y,paint);
             }
         }
+        drawSpine(c,thickness);
         drawCover(c);
         if(progress<.8f) {
             c.saveLayerAlpha(0,0,getWidth(),getHeight(),(int)(255*(1-Math.min(1,progress*1.8f))));
             drawInformation(c); c.restore();
         }
+    }
+
+    /** Rounded spine band on the left of the cover; its width is the book thickness in dp. */
+    private void drawSpine(Canvas c,float thickness) {
+        float fade=1-Math.min(1f,progress*2.4f);
+        if(fade<=.01f || thickness<dp(2)) return;
+        float left=book.left-thickness;
+        float top=book.top+dp(3);
+        float bottom=book.bottom-dp(4);
+        spine.set(left,top,book.left,bottom);
+        float radius=thickness*.46f;
+        int base=colors.dark?0xff2b332d:0xffe8e2d2;
+        paint.setShader(null); paint.setStyle(Paint.Style.FILL);
+        paint.setColor((((int)(255*fade))<<24)|(base&0xffffff));
+        paint.setShadowLayer(dp(16),dp(2),dp(11),colors.dark?0x78000000:0x3a5f4d37);
+        c.drawRoundRect(spine,radius,radius,paint);
+        paint.clearShadowLayer();
+        // Cylindrical shading: darker at both edges, a soft highlight on the outer third.
+        paint.setShader(new LinearGradient(spine.left,0,spine.right,0,
+                new int[]{(int)(0x52*fade)<<24, 0, ((int)(0x24*fade)<<24)|0xffffff, (int)(0x3c*fade)<<24},
+                new float[]{0f,.30f,.56f,1f},Shader.TileMode.CLAMP));
+        spinePath.reset(); spinePath.addRoundRect(spine,radius,radius,Path.Direction.CW);
+        c.save(); c.clipPath(spinePath); c.drawRect(spine,paint); c.restore();
+        paint.setShader(null);
+        // Crease where the spine meets the cover.
+        paint.setStrokeWidth(dp(.9f));
+        paint.setColor((int)(0x4a*fade)<<24);
+        c.drawLine(book.left-dp(.5f),top+dp(2),book.left-dp(.5f),bottom-dp(2),paint);
+        paint.setStrokeWidth(dp(.7f));
+        paint.setColor((((int)(0x66*fade))<<24)|0xffffff);
+        c.drawLine(book.left-dp(1.4f),top+dp(4),book.left-dp(1.4f),bottom-dp(4),paint);
     }
 
     private void drawCover(Canvas c) {
@@ -179,7 +220,7 @@ final class HomeSceneView extends View {
     @Override public boolean onTouchEvent(MotionEvent event) {
         int action=event.getActionMasked();
         if(action==MotionEvent.ACTION_DOWN) {
-            if(!book.contains(event.getX(),event.getY())) return false;
+            if(!book.contains(event.getX(),event.getY()) && !spine.contains(event.getX(),event.getY())) return false;
             listener.onGrab(); tracking=true; pointer=event.getPointerId(0);
             gesture.begin(event.getX(),event.getY(),book.width(),progress);
             velocity=VelocityTracker.obtain(); velocity.addMovement(event);
