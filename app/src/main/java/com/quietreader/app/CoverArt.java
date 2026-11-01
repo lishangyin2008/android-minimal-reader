@@ -9,7 +9,7 @@ final class CoverArt {
     private final Path path = new Path();
     private final Random random = new Random(28);
 
-    void draw(Canvas c, float width, float height) {
+    void draw(Canvas c, float width, float height, String title, String author) {
         c.save();
         c.scale(width / 300f, height / 440f);
         p.setShader(new LinearGradient(0, 0, 300, 440,
@@ -63,12 +63,16 @@ final class CoverArt {
         p.setColor(0x0c635e4f);
         for(int i=0;i<1400;i++) c.drawCircle(random.nextFloat()*300,random.nextFloat()*440,.25f,p);
         p.setTypeface(Typeface.create("serif", Typeface.NORMAL)); p.setColor(0xff303d35); p.setTextSize(29);
-        String title="山静日长";
-        for(int i=0;i<title.length();i++) c.drawText(title.substring(i,i+1),242,73+i*35,p);
-        p.setTextSize(9); p.setColor(0xff667164);
-        c.drawText("静",252,231,p); c.drawText("读",252,244,p); c.drawText("编",252,265,p);
+        float glyphStep=Math.min(35f,360f/Math.max(1,title.length()));
+        float titleSize=Math.min(29f,glyphStep*.84f);
+        p.setTextSize(titleSize);
+        for(int i=0;i<title.length();i++) c.drawText(title.substring(i,i+1),242,73+i*glyphStep,p);
+        p.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+        p.setTextSize(8); p.setColor(0xff667164);
+        c.drawText("静读",252,242,p);
         p.setColor(0xff6f8074); p.setTextSize(7); p.setTextAlign(Paint.Align.CENTER);
-        c.drawText("把日子，读得慢一些",150,425,p); p.setTextAlign(Paint.Align.LEFT);
+        c.drawText(author,150,417,p);
+        c.drawText("把日子，读得慢一些",150,429,p); p.setTextAlign(Paint.Align.LEFT);
         c.restore();
     }
 

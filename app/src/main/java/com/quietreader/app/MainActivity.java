@@ -9,13 +9,20 @@ import android.os.*;
 import android.view.*;
 import android.view.animation.PathInterpolator;
 import android.widget.*;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 
 public final class MainActivity extends Activity implements HomeSceneView.Listener {
+    private static final String BOOK_ASSET = "current_book.txt";
+    private static final String KEY_READING = "reading";
+    private static final String KEY_OFFSET = "character_offset";
     private FrameLayout stage;
     private HomeSceneView scene;
-    private ScrollView reader;
+    private ReaderView reader;
     private LinearLayout navigation;
     private Palette palette;
+    private TxtBook book;
+    private ReadingStore readingStore;
     private ValueAnimator animation;
     private boolean reading;
     private android.window.OnBackInvokedCallback backCallback;
@@ -44,40 +51,49 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
             } else { left=insets.getSystemWindowInsetLeft();top=insets.getSystemWindowInsetTop();right=insets.getSystemWindowInsetRight();bottom=insets.getSystemWindowInsetBottom(); }
             root.setPadding(left,top,right,bottom); return insets;
         });
-        reader=createReader(); stage.addView(reader,new FrameLayout.LayoutParams(-1,-1));
+        reader=new ReaderView(this,palette,(offset,fraction)->{
+            if(readingStore!=null) readingStore.save(offset);
+        });
+        stage.addView(reader,new FrameLayout.LayoutParams(-1,-1));
         scene=new HomeSceneView(this,palette,this); stage.addView(scene,new FrameLayout.LayoutParams(-1,-1));
         navigation=createNavigation(); stage.addView(navigation,new FrameLayout.LayoutParams(dp(52),dp(128)));
         scene.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->placeNavigation());
         setContentView(root); root.requestApplyInsets();
-        reading=saved!=null && saved.getBoolean("reading",false);
+        reading=saved!=null && saved.getBoolean(KEY_READING,false);
         showCommittedState();
+        loadBook();
         if(Build.VERSION.SDK_INT>=33) {
             backCallback=()->goBack();
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,backCallback);
         }
     }
 
-    private ScrollView createReader() {
-        ScrollView scroll=new ScrollView(this); scroll.setFillViewport(true);
-        scroll.setBackgroundColor(palette.paper); scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        LinearLayout content=new LinearLayout(this); content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(28),dp(44),dp(28),dp(42));
-        TextView eyebrow=text("山静日长  /  卷首",11,palette.muted); eyebrow.setLetterSpacing(.12f);
-        content.addView(eyebrow);
-        TextView title=text("把日子读慢一些",26,palette.ink); title.setTypeface(Typeface.create("serif",Typeface.NORMAL));
-        LinearLayout.LayoutParams titleParams=new LinearLayout.LayoutParams(-1,-2); titleParams.topMargin=dp(24);titleParams.bottomMargin=dp(28);
-        content.addView(title,titleParams);
-        TextView body=text("　　清晨的风从半开的窗里走进来，先翻动桌上的一页纸，又轻轻停在茶杯旁。山还没有完全醒，薄雾把远处的树连成了柔软的轮廓。\n\n"
-                +"　　我把手机放远了一点，坐下来读一本书。没有一定要读完的章节，也没有必须记住的句子。只是让眼睛跟着文字走，偶尔抬头，看看光怎样一点点移过窗台。\n\n"
-                +"　　院子里的猫伸了个懒腰，跳上石阶。它似乎从不着急，知道太阳总会照到自己喜欢的地方。\n\n"
-                +"　　原来安静并不需要走到很远的地方。有时，只要翻开一页书，给自己留下一小段不被催促的时间。\n\n"
-                +"　　风还在吹。今天的故事，就从这里开始。",18,palette.ink);
-        body.setTypeface(Typeface.create("serif",Typeface.NORMAL)); body.setLineSpacing(dp(5),1.35f);
-        content.addView(body,new LinearLayout.LayoutParams(-1,-2));
-        scroll.addView(content); return scroll;
-    }
-    private TextView text(String value,float size,int color) {
-        TextView text=new TextView(this);text.setText(value);text.setTextSize(size);text.setTextColor(color);text.setIncludeFontPadding(false);return text;
+    private void loadBook() {
+        new Thread(() -> {
+            try(InputStream input=getAssets().open(BOOK_ASSET);
+                ByteArrayOutputStream output=new ByteArrayOutputStream(524288)) {
+                byte[] buffer=new byte[16_384];
+                int count;
+                while((count=input.read(buffer))!=-1) output.write(buffer,0,count);
+                TxtBook loaded=TxtBook.parse(output.toByteArray(),BOOK_ASSET);
+                runOnUiThread(() -> {
+                    if(isFinishing() || isDestroyed()) return;
+                    book=loaded;
+                    readingStore=new ReadingStore(this,loaded.text);
+                    scene.setBook(loaded);
+                    reader.setBook(loaded.title,loaded.text,
+                            readingStore.load(loaded.text.length()));
+                });
+            } catch(Exception error) {
+                runOnUiThread(() -> {
+                    if(isFinishing() || isDestroyed()) return;
+                    TxtBook failed=TxtBook.error("请确认本地书籍文件可用");
+                    book=failed;
+                    scene.setBook(failed);
+                    reader.setBook(failed.title,failed.text,0);
+                });
+            }
+        },"load-book").start();
     }
 
     private LinearLayout createNavigation() {
@@ -132,7 +148,13 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
             private boolean canceled;
             @Override public void onAnimationCancel(Animator a){canceled=true;}
             @Override public void onAnimationEnd(Animator a){
-                if(!canceled){reading=open;animation=null;showCommittedState();if(reading)reader.announceForAccessibility("已打开山静日长");}
+                if(!canceled){
+                    reading=open;animation=null;showCommittedState();
+                    if(reading) {
+                        reader.requestFocus();
+                        reader.announceForAccessibility("已打开"+scene.bookTitle());
+                    }
+                }
             }
         });
         animation.start();
@@ -146,13 +168,26 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
     }
     private void stopAnimation(){if(animation!=null){ValueAnimator old=animation;animation=null;old.cancel();}}
     private void goBack(){
-        if(reading || scene.getProgress()>0 || animation!=null){stopAnimation();scene.cancelGesture();reading=false;reader.scrollTo(0,0);showCommittedState();}
+        if(reading || scene.getProgress()>0 || animation!=null){stopAnimation();scene.cancelGesture();reading=false;showCommittedState();}
         else finish();
     }
     @Override public void onBackPressed(){goBack();}
-    @Override protected void onPause(){super.onPause();stopAnimation();scene.cancelGesture();showCommittedState();}
-    @Override protected void onSaveInstanceState(Bundle state){state.putBoolean("reading",reading);super.onSaveInstanceState(state);}
-    @Override protected void onDestroy(){stopAnimation();if(Build.VERSION.SDK_INT>=33&&backCallback!=null)getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);super.onDestroy();}
+    @Override protected void onPause(){
+        super.onPause();
+        stopAnimation();scene.cancelGesture();
+        if(reading&&readingStore!=null) readingStore.save(reader.getOffset());
+        showCommittedState();
+    }
+    @Override protected void onSaveInstanceState(Bundle state){
+        state.putBoolean(KEY_READING,reading);
+        if(reading) state.putInt(KEY_OFFSET,reader.getOffset());
+        super.onSaveInstanceState(state);
+    }
+    @Override protected void onDestroy(){
+        stopAnimation();
+        if(Build.VERSION.SDK_INT>=33&&backCallback!=null)getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
+        super.onDestroy();
+    }
     private int dp(float v){return Math.round(v*getResources().getDisplayMetrics().density);}
 
     private static final class Symbol extends Drawable {

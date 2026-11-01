@@ -17,6 +17,7 @@ final class HomeSceneView extends View {
     private final RectF book = new RectF(), page = new RectF(), temp = new RectF();
     private final OpenBookGesture gesture;
     private final Listener listener;
+    private TxtBook bookData = new TxtBook("正在读取","本地 TXT","");
     private Bitmap artwork;
     private Shader atmosphere, coverShading;
     private VelocityTracker velocity;
@@ -29,7 +30,7 @@ final class HomeSceneView extends View {
         super(context); this.colors=colors; this.listener=listener;
         density=getResources().getDisplayMetrics().density;
         gesture=new OpenBookGesture(ViewConfiguration.get(context).getScaledTouchSlop());
-        setContentDescription("山静日长，静读编。左滑书封开始阅读；使用辅助功能时双击打开。");
+        updateContentDescription();
         setClickable(true); setFocusable(true);
         if(android.os.Build.VERSION.SDK_INT<28) setLayerType(View.LAYER_TYPE_SOFTWARE,null);
     }
@@ -46,16 +47,30 @@ final class HomeSceneView extends View {
         float top=Math.max(dp(26),h*.12f);
         if(w>h) { top=dp(18); left=dp(42); coverH=h-dp(80); coverW=coverH/1.46f; }
         book.set(left,top,left+coverW,top+coverH);
-        if(artwork!=null) artwork.recycle();
-        int pixelWidth=Math.min(900,Math.max(300,(int)coverW));
-        artwork=Bitmap.createBitmap(pixelWidth,(int)(pixelWidth*1.4667f),Bitmap.Config.ARGB_8888);
-        new CoverArt().draw(new Canvas(artwork),artwork.getWidth(),artwork.getHeight());
+        recreateArtwork();
         atmosphere=new RadialGradient(w*.34f,h*.26f,w,colors.dark?0xff30362e:0xfffffcf4,colors.background,Shader.TileMode.CLAMP);
         coverShading=new LinearGradient(0,0,artwork.getWidth()*.13f,0,new int[]{0x504a4439,0x05ffffff,0x28918b7a,0x00ffffff},new float[]{0,.32f,.55f,1},Shader.TileMode.CLAMP);
     }
 
+    private void recreateArtwork() {
+        if(book.isEmpty()) return;
+        if(artwork!=null) artwork.recycle();
+        int pixelWidth=Math.min(900,Math.max(300,(int)book.width()));
+        artwork=Bitmap.createBitmap(pixelWidth,(int)(pixelWidth*1.4667f),Bitmap.Config.ARGB_8888);
+        new CoverArt().draw(new Canvas(artwork),artwork.getWidth(),artwork.getHeight(),
+                bookData.title,bookData.author);
+    }
+
     void setProgress(float value) { progress=value; invalidate(); }
     float getProgress() { return progress; }
+    String bookTitle() { return bookData.title; }
+    void setBook(TxtBook source) {
+        bookData=source;
+        recreateArtwork();
+        updateContentDescription();
+        requestLayout();
+        invalidate();
+    }
     void cancelGesture() {
         tracking=false; pointer=-1; gesture.cancel();
         if(velocity!=null) { velocity.recycle(); velocity=null; }
@@ -65,15 +80,23 @@ final class HomeSceneView extends View {
         c.drawColor(colors.background);
         drawAtmosphere(c);
         float settle=smooth(Math.min(1,progress/.88f));
+        float thickness=dp(TxtBook.thicknessDp(bookData.readableChars));
         page.set(lerp(book.left,dp(22),settle),lerp(book.top,dp(18),settle),
-                lerp(book.right,getWidth()-dp(22),settle),lerp(book.bottom,getHeight()-dp(18),settle));
+                lerp(book.right+thickness,getWidth()-dp(22),settle),
+                lerp(book.bottom,getHeight()-dp(18),settle));
         // Paper block and grounded shadow remain underneath the turning cover.
-        paint.setColor(colors.paper); paint.setShadowLayer(dp(20)*(1-progress),dp(3),dp(17),colors.dark?0x78000000:0x38665137);
-        temp.set(page); temp.offset(dp(6)*(1-progress),dp(4)*(1-progress));
+        paint.setColor(colors.paper);
+        paint.setShadowLayer(dp(18)+thickness*.32f,dp(3),dp(17),
+                colors.dark?0x78000000:0x38665137);
+        temp.set(page); temp.offset((thickness*.2f+dp(3))*(1-progress),dp(4)*(1-progress));
         c.drawRoundRect(temp,dp(5),dp(5),paint); paint.clearShadowLayer();
-        paint.setColor(colors.dark?0xff5b6158:0xffdad7c9); paint.setStrokeWidth(dp(.6f));
-        for(int i=1;i<=4;i++) c.drawLine(page.right+dp(i)*(1-progress),page.top+dp(8),page.right+dp(i)*(1-progress),page.bottom-dp(5),paint);
         paint.setColor(colors.paper); c.drawRoundRect(page,dp(4),dp(4),paint);
+        paint.setColor(colors.dark?0xff5b6158:0xffdad7c9); paint.setStrokeWidth(dp(.6f));
+        int layers=Math.max(4,Math.round(TxtBook.thicknessDp(bookData.readableChars)/3f));
+        for(int i=1;i<=layers;i++) {
+            float edge=page.right-thickness+thickness*i/(layers+1f);
+            c.drawLine(edge,page.top+dp(8),edge,page.bottom-dp(5),paint);
+        }
         if(progress>.08f) {
             int alpha=(int)(Math.min(1,progress*2)*130);
             paint.setColor((alpha<<24)|(colors.muted&0xffffff)); paint.setStrokeWidth(dp(1));
@@ -120,13 +143,19 @@ final class HomeSceneView extends View {
         float left=book.left+dp(14), y=book.bottom+dp(40), width=book.width()-dp(24);
         boolean wide=getWidth()>getHeight();
         if(wide) { left=book.right+dp(36); y=book.top+dp(85); width=getWidth()-left-dp(90); }
-        paint.setColor(colors.ink); paint.setTypeface(Typeface.create("serif",Typeface.NORMAL)); paint.setTextSize(dp(wide?25:29));
-        c.drawText("山静日长",left,y,paint);
+        paint.setColor(colors.ink); paint.setTypeface(Typeface.create("serif",Typeface.NORMAL));
+        float titleSize=dp(wide?25:29);
+        paint.setTextSize(titleSize);
+        while(titleSize>dp(19) && paint.measureText(bookData.title)>width) {
+            titleSize-=dp(1); paint.setTextSize(titleSize);
+        }
+        c.drawText(bookData.title,left,y,paint);
         paint.setTypeface(Typeface.create("sans-serif",Typeface.NORMAL)); paint.setTextSize(dp(13)); paint.setColor(colors.muted);
-        c.drawText("静读 · 原创示例",left,y+dp(29),paint);
+        c.drawText(bookData.author,left,y+dp(29),paint);
         paint.setColor(colors.dark?0xff353e37:0xffdeddd3); temp.set(left,y+dp(49),left+Math.max(dp(45),width),y+dp(51)); c.drawRoundRect(temp,dp(1),dp(1),paint);
         paint.setColor(colors.ink); c.drawCircle(left+dp(2),y+dp(50),dp(2),paint);
-        paint.setTextSize(dp(11)); paint.setColor(colors.muted); c.drawText("未读  /  一段安静的时光",left,y+dp(74),paint);
+        paint.setTextSize(dp(11)); paint.setColor(colors.muted);
+        c.drawText("本地 TXT  /  " + bookData.readableChars + " 字",left,y+dp(74),paint);
         if(y+dp(135)<getHeight()) {
             paint.setTypeface(Typeface.create("serif",Typeface.NORMAL)); paint.setTextSize(dp(13));
             c.drawText("“ 风经过窗边，日子慢了下来。 ”",left,y+dp(116),paint);
@@ -179,11 +208,16 @@ final class HomeSceneView extends View {
     @Override public boolean performClick() { super.performClick(); listener.onOpen(); return true; }
     @Override public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
         super.onInitializeAccessibilityNodeInfo(info); info.setClassName("android.widget.Button");
-        info.addAction(new AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK,"打开山静日长"));
+        info.addAction(new AccessibilityNodeInfo.AccessibilityAction(
+                AccessibilityNodeInfo.ACTION_CLICK,"打开" + bookData.title));
     }
     @Override protected void onDetachedFromWindow() {
         cancelGesture(); super.onDetachedFromWindow();
     }
     private static float lerp(float a,float b,float t) { return a+(b-a)*t; }
     private static float smooth(float t) { return t*t*(3-2*t); }
+    private void updateContentDescription() {
+        setContentDescription(bookData.title+"，"+bookData.author
+                +"。左滑书封开始阅读；使用辅助功能时双击打开。");
+    }
 }

@@ -1,4 +1,5 @@
 .codex-attachments/
+.agent-tasks/
 .tools/
 .gradle/
 **/build/
