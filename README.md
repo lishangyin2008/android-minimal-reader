@@ -1,17 +1,20 @@
 # 静读 · 安卓极简阅读器
 
-Java + Android 原生 View 实现的轻量阅读器。当前为 **0.1 首页交互原型**。
+Java + Android 原生 View 实现的轻量阅读器。当前为 **0.2 原型：含 TXT 分页阅读**。
 
 ## 体验原型
 
-[下载 Debug APK](artifacts/quiet-reader-0.1.0-debug.apk)（Android 6.0 / API 23 及以上）。这是用于体验的调试签名版本，不是正式发行版。
+[下载 0.2 Debug APK](artifacts/quiet-reader-0.2.0-debug.apk)（Android 6.0 / API 23 及以上）。这是用于体验的调试签名版本，不是正式发行版。文件大小 281,712 字节（2026-11-01 15:07 构建），`versionCode 2` / `versionName 0.2.0`。
 
 - 暖白 / 深色首页随系统主题切换，原创山水书封、独立绘制的书脊与纸页、轻玻璃导航。
-- 从书封内向左滑动：封面沿书脊翻开，进入《山静日长》原创示例正文。
-- 短距离松手回弹；系统返回回首页；辅助功能可直接执行“打开书籍”。
-- 右侧仅保留“+ / ···”，本次点击仅提示功能后续开放。
+- 首页书名、作者与无障碍文案改为读取随包 TXT 的解析结果：当前为《不能承受的生命之轻》/ 米兰·昆德拉。
+- 从书封内向左滑动：封面沿书脊翻开，进入分页阅读；短距离松手回弹；系统返回回首页；辅助功能可直接执行“打开书籍”。
+- 阅读页逐页显示 TXT 正文：左右滑动或点击屏幕左右区域翻页；页码默认隐藏，轻点屏幕中间显示“当前页 / 总页数 · 百分比”，再点一次隐藏；按字符偏移记住上次阅读位置。
+- 右侧仍只保留“+ / ···”，本次点击仅提示功能后续开放。
 
-本次尚未实现书籍导入、书架、分页、选文、目录或完整阅读引擎。书厚是示例值；正文可滚动查看。安装后占用、真机画面、帧率均待设备验证。
+本次只内置一本示例 TXT（`app/src/main/assets/current_book.txt`，493,817 字节）。尚未实现书架、导入、目录、选文、排版设置、滚动模式或翻页动画，因此“可以阅读”仅指这一本随包书籍。全书正文 165,449 个非空白字符，书厚按字数估算为 25.4dp，均为源码解析结果；安装后占用、真机画面、帧率、触摸手感、旋转与生命周期表现均待设备验证。
+
+测试：`scripts/test_txtbook.ps1`（TxtBook 纯 Java，88 项断言 0 失败）与 `scripts/test_gestures.ps1`（16 项手势检查）在本机构建前均通过。
 
 ## 文档
 
@@ -33,16 +36,15 @@ Java + Android 原生 View 实现的轻量阅读器。当前为 **0.1 首页交�
 python scripts/setup_tools.py
 powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -Release
 powershell -ExecutionPolicy Bypass -File scripts/test_gestures.ps1
+powershell -ExecutionPolicy Bypass -File scripts/test_txtbook.ps1
 ```
 
 工具下载到被 Git 忽略的 `.tools`，不全局安装。Gradle 首次构建需下载依赖，建议预留至少 3GB 可用空间。中文路径下已设置 Android 路径检查例外；遇到工具路径兼容问题可将项目复制到纯英文路径构建。
 
-Debug 输出：`app/build/outputs/apk/debug/app-debug.apk`。Release 输出尚未配置发行签名，不能直接当成正式安装包分发。
+Debug 输出：`app/build/outputs/apk/debug/app-debug.apk`（281,712 字节，2026-11-01 15:07 构建）。Release 输出 `app-release-unsigned.apk` 为 239,257 字节（15:09 构建，已启用 R8），尚未配置发行签名，不能直接当成正式安装包分发。工程 `versionName` 已升到 `0.2.0`（`versionCode 2`）。
 
 ## 素材与体积
 
 封面由项目原生绘制代码生成并缓存；未内置字体、照片或第三方 UI 框架。本次尝试 imagegen 两次均失败，因此没有声称使用生成图片。参考图仅用于设计讨论，保存在 `docs/references`，不打包进 APK。
 
-10MB 安装占用与稳定 60fps 是完整产品的待验证目标。当前原型体积不能代表未来加入 TXT、EPUB、PDF 后的体积。
-
-
+当前 debug 包比 0.1 的 29,181 字节增大约 252KB，主要来自随包的 493,817 字节示例 TXT（构建时压缩），不代表阅读引擎本身的开销；也不能代表未来加入书架、EPUB、PDF 后的体积。10MB 安装占用与稳定 60fps 仍是完整产品的待验证目标。
