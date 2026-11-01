@@ -4,7 +4,7 @@ Java + Android 原生 View 实现的轻量阅读器。当前为 **0.2 原型：�
 
 ## 体验原型
 
-[下载 0.3 Debug APK](artifacts/quiet-reader-0.3.0-debug.apk)（Android 6.0 / API 23 及以上）。这是用于体验的调试签名版本，不是正式发行版。文件大小 283,303 字节（2026-11-01 16:00 构建），`versionCode 4` / `versionName 0.3.0`。
+[下载 0.3.1 Debug APK](artifacts/quiet-reader-0.3.1-debug.apk)（Android 6.0 / API 23 及以上）。这是用于体验的调试签名版本，不是正式发行版。文件大小 283,763 字节（2026-11-01 16:13 构建），`versionCode 5` / `versionName 0.3.1`。
 
 - 暖白 / 深色首页随系统主题切换，原创山水书封、独立绘制的书脊与纸页、轻玻璃导航。
 - 封面左侧是一条融进封面的书脊，**竖排书名**画在书脊上；封面右侧仍保留竖排大标题。
@@ -43,7 +43,7 @@ powershell -ExecutionPolicy Bypass -File scripts/test_txtbook.ps1
 
 工具下载到被 Git 忽略的 `.tools`，不全局安装。Gradle 首次构建需下载依赖，建议预留至少 3GB 可用空间。中文路径下已设置 Android 路径检查例外；遇到工具路径兼容问题可将项目复制到纯英文路径构建。
 
-Debug 输出：`app/build/outputs/apk/debug/app-debug.apk`（283,303 字节，2026-11-01 16:00 构建）。Release 输出 `app-release-unsigned.apk` 为 240,161 字节（16:01 构建，已启用 R8），尚未配置发行签名，不能直接当成正式安装包分发。工程 `versionName` 为 `0.3.0`（`versionCode 4`）。
+Debug 输出：`app/build/outputs/apk/debug/app-debug.apk`（283,763 字节，2026-11-01 16:13 构建）。Release 输出 `app-release-unsigned.apk` 为 240,457 字节（16:14 构建，已启用 R8），尚未配置发行签名，不能直接当成正式安装包分发。工程 `versionName` 为 `0.3.1`（`versionCode 5`）。
 
 ## 素材与体积
 

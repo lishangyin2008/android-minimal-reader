@@ -160,17 +160,18 @@ final class HomeSceneView extends View {
         float left=wide?book.right+dp(44):book.left+dp(14);
         float y=wide?book.top+dp(96):book.bottom+dp(40);
         float width=wide?getWidth()-left-dp(78):book.width()-dp(24);
+        if(width<dp(120)) return; // split-screen sliver: a text column there would be unreadable, so draw none
         paint.setColor(colors.ink); paint.setTypeface(Typeface.create("serif",Typeface.NORMAL));
-        float titleSize=dp(wide?30:29);
+        float titleSize=dp(wide?30:29), minTitle=dp(wide?18:19);
         paint.setTextSize(titleSize);
-        while(titleSize>dp(wide?22:19) && paint.measureText(bookData.title)>width) {
+        while(titleSize>minTitle && paint.measureText(bookData.title)>width) {
             titleSize-=dp(1); paint.setTextSize(titleSize);
         }
-        c.drawText(bookData.title,left,y,paint);
+        c.drawText(fit(bookData.title,width),left,y,paint);
         paint.setTypeface(Typeface.create("sans-serif",Typeface.NORMAL)); paint.setTextSize(dp(wide?14:13)); paint.setColor(colors.muted);
-        c.drawText(bookData.author,left,y+dp(wide?34:29),paint);
+        c.drawText(fit(bookData.author,width),left,y+dp(wide?34:29),paint);
         // Quiet reading progress: a hairline track with a filled portion, no bar chrome.
-        float barY=y+dp(wide?62:49), barW=Math.max(dp(60),Math.min(width,wide?dp(300):width));
+        float barY=y+dp(wide?62:49), barW=Math.min(width,Math.max(dp(40),wide?dp(300):width));
         float fraction=readingFraction;
         paint.setColor(colors.dark?0xff353e37:0xffdeddd3);
         temp.set(left,barY,left+barW,barY+dp(2)); c.drawRoundRect(temp,dp(1),dp(1),paint);
@@ -179,12 +180,20 @@ final class HomeSceneView extends View {
         paint.setTextSize(dp(11)); paint.setColor(colors.muted);
         c.drawText((fraction>0?"已读 "+Math.round(fraction*100)+"%  ·  ":"")+bookData.readableChars+" 字",left,barY+dp(22),paint);
         float quoteY=barY+dp(wide?74:58);
-        if(quoteY+dp(20)<getHeight()) {
+        // Both the quote and the hint must fit: the guard has to cover the hint line and its descent.
+        if(quoteY+dp(wide?50:54)<getHeight()) {
             paint.setTypeface(Typeface.create("serif",Typeface.NORMAL)); paint.setTextSize(dp(13));
-            c.drawText("“ 风经过窗边，日子慢了下来。 ”",left,quoteY,paint);
+            c.drawText(fit("“ 风经过窗边，日子慢了下来。 ”",width),left,quoteY,paint);
             paint.setTypeface(Typeface.create("sans-serif",Typeface.NORMAL)); paint.setTextSize(dp(10));
-            c.drawText("←  左滑书封，开始阅读",left,quoteY+dp(wide?26:28),paint);
+            c.drawText(fit("←  左滑书封，开始阅读",width),left,quoteY+dp(wide?26:28),paint);
         }
+    }
+
+    /** Ellipsizes with the current paint so a long title or quote never runs under the capsule. */
+    private String fit(String text,float width) {
+        if(paint.measureText(text)<=width) return text;
+        int count=paint.breakText(text,true,Math.max(dp(8),width-dp(12)),null);
+        return text.substring(0,Math.max(1,Math.min(count,text.length())))+"…";
     }
 
     private void drawAtmosphere(Canvas c) {

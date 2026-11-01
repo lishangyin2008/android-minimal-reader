@@ -89,6 +89,7 @@ final class CoverArt {
         p.setColor(0x33000000); p.setStrokeWidth(.8f); c.drawLine(w-.6f,0,w-.6f,440,p);
         p.setColor(0x40ffffff); c.drawLine(w-1.6f,0,w-1.6f,440,p);
         int n=title.length();
+        if(n>24) { title=title.substring(0,23)+"…"; n=24; }
         if(n>0) {
             float step=Math.min(19f,(440f-72f)/n);
             float size=Math.max(8f,Math.min(16f,step*.84f));

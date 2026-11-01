@@ -46,7 +46,7 @@ final class ReaderView extends View implements PaginationTask.Callback {
     private int pageCount, page;
     private boolean complete;
     private PageLayout pageLayout;    // main-thread layout used for drawing
-    private float padX, contentTop, contentWidth, contentHeight, footerBaseline;
+    private float padX, contentTop, contentLeft, contentWidth, contentHeight, footerBaseline;
     private float downX, downY;
     private boolean tracking;
     private boolean chromeVisible;    // page indicator is hidden by default; middle tap toggles it
@@ -95,15 +95,22 @@ final class ReaderView extends View implements PaginationTask.Callback {
         pageLayout = null;
         int w = getWidth(), h = getHeight();
         if (text.isEmpty() || w <= 0 || h <= 0) { invalidate(); return; }
-        padX = 28 * density;
+        padX = Math.min(28 * density, w * .075f);
         contentTop = 32 * density;
         footerBaseline = h - 16 * density;
-        contentWidth = Math.max(40 * density, w - 2 * padX);
+        // Cap the measure so a tablet line never stretches past a comfortable reading width.
+        contentWidth = Math.min(Math.max(40 * density, w - 2 * padX), 640 * density);
+        contentLeft = (w - contentWidth) / 2f;
         contentHeight = Math.max(60 * density, h - contentTop - 30 * density);
-        twoPage = w > h;
-        gutter = twoPage ? Math.max(18 * density, w * .04f) : 0f;
-        columnWidth = twoPage ? (contentWidth - gutter) / 2f : contentWidth;
-        body.setTextSize(18 * scaledDensity);
+        float candidateGutter = Math.max(18 * density, w * .04f);
+        float candidateColumn = (contentWidth - candidateGutter) / 2f;
+        // Two columns only pay off when each column still holds a comfortable line (~16+ characters).
+        twoPage = w > h && candidateColumn >= 300 * density;
+        gutter = twoPage ? candidateGutter : 0f;
+        columnWidth = twoPage ? candidateColumn : contentWidth;
+        // Honour the system font scale up to 1.3x; beyond that small screens lose too many characters per line.
+        float fontScale = Math.min(1.3f, scaledDensity / density);
+        body.setTextSize(18 * density * fontScale);
         Paint.FontMetrics fm = body.getFontMetrics();
         float lineHeight = (fm.descent - fm.ascent) + 6 * density;
         float baseline = -fm.ascent + 3 * density;
@@ -118,7 +125,8 @@ final class ReaderView extends View implements PaginationTask.Callback {
     @Override public void onPages(int[] starts, int count, boolean complete) {
         pageStarts = starts; pageCount = count; this.complete = complete;
         page = pageContaining(anchor);
-        if (twoPage) page -= page % 2; // a spread always starts on an even page
+        if (twoPage) page -= page % 2; // a spread always starts on its left page
+        if (pageCount > 0) anchor = pageStarts[page]; // keep the saved position in step with what is shown
         showPage();
     }
 
@@ -166,15 +174,16 @@ final class ReaderView extends View implements PaginationTask.Callback {
             c.drawText("正在排版…", getWidth() / 2f, footerBaseline, chrome);
             return;
         }
-        drawColumn(c, page, padX);
+        drawColumn(c, page, contentLeft);
         if (twoPage && page + 1 < pageCount) {
-            drawColumn(c, page + 1, padX + columnWidth + gutter);
+            drawColumn(c, page + 1, contentLeft + columnWidth + gutter);
             drawFold(c);
         }
         if (chromeVisible) {
             String indicator = twoPage && page + 1 < pageCount
-                    ? (page + 1) + "–" + (page + 2) + " / " + pageCount
-                    : (page + 1) + " / " + pageCount;
+                    ? (page + 1) + "–" + (page + 2)
+                    : (page + 1) + "";
+            if (complete) indicator += " / " + pageCount;
             c.drawText(indicator + "  ·  " + Math.round(getFraction() * 100) + "%",
                     getWidth() / 2f, footerBaseline, chrome);
         }
@@ -190,7 +199,7 @@ final class ReaderView extends View implements PaginationTask.Callback {
 
     /** Soft fold down the middle of an open book, so the two columns read as facing pages. */
     private void drawFold(Canvas c) {
-        float foldX = padX + columnWidth + gutter * .5f;
+        float foldX = contentLeft + columnWidth + gutter * .5f;
         float half = gutter * .5f;
         foldPaint.setShader(new LinearGradient(foldX - half, 0, foldX + half, 0,
                 new int[]{0x00000000, colors.dark ? 0x2e000000 : 0x1f5a4a35, 0x00000000},
