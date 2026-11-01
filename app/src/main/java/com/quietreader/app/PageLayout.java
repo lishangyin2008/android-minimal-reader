@@ -49,10 +49,11 @@ final class PageLayout {
         int limit = Math.min(newline, pos + MAX_LINE_CHARS);
         int end = pos + Math.max(1, paint.breakText(text, pos, limit, true, width, null));
         if (end >= newline) return newline;
-        if (Character.isLowSurrogate(text.charAt(end)) && end - 1 > pos) end--;
         // Basic kinsoku: no closing punctuation at line start, no opening punctuation at line end.
         while (end - 1 > pos && NO_LINE_START.indexOf(text.charAt(end)) >= 0) end--;
         while (end - 1 > pos && NO_LINE_END.indexOf(text.charAt(end - 1)) >= 0) end--;
-        return end;
+        // Never end a line between the two halves of a surrogate pair; keep at least one whole code point.
+        if (Character.isLowSurrogate(text.charAt(end))) end--;
+        return Math.max(end, pos + Character.charCount(text.codePointAt(pos)));
     }
 }

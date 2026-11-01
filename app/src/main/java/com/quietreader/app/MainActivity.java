@@ -15,7 +15,8 @@ import java.io.InputStream;
 public final class MainActivity extends Activity implements HomeSceneView.Listener {
     private static final String BOOK_ASSET = "current_book.txt";
     private static final String KEY_READING = "reading";
-    private static final String KEY_OFFSET = "character_offset";
+    /** Parsed once per process: rotation must not re-read and re-parse the whole asset. */
+    private static TxtBook cachedBook;
     private FrameLayout stage;
     private HomeSceneView scene;
     private ReaderView reader;
@@ -69,6 +70,7 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
     }
 
     private void loadBook() {
+        if (cachedBook != null) { applyBook(cachedBook); return; }
         new Thread(() -> {
             try(InputStream input=getAssets().open(BOOK_ASSET);
                 ByteArrayOutputStream output=new ByteArrayOutputStream(524288)) {
@@ -78,22 +80,23 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
                 TxtBook loaded=TxtBook.parse(output.toByteArray(),BOOK_ASSET);
                 runOnUiThread(() -> {
                     if(isFinishing() || isDestroyed()) return;
-                    book=loaded;
-                    readingStore=new ReadingStore(this,loaded.text);
-                    scene.setBook(loaded);
-                    reader.setBook(loaded.title,loaded.text,
-                            readingStore.load(loaded.text.length()));
+                    cachedBook=loaded;
+                    applyBook(loaded);
                 });
             } catch(Exception error) {
                 runOnUiThread(() -> {
                     if(isFinishing() || isDestroyed()) return;
-                    TxtBook failed=TxtBook.error("请确认本地书籍文件可用");
-                    book=failed;
-                    scene.setBook(failed);
-                    reader.setBook(failed.title,failed.text,0);
+                    applyBook(TxtBook.error("请确认本地书籍文件可用"));
                 });
             }
         },"load-book").start();
+    }
+
+    private void applyBook(TxtBook loaded) {
+        book=loaded;
+        readingStore=new ReadingStore(this,loaded.text);
+        scene.setBook(loaded);
+        reader.setBook(loaded.title,loaded.text,readingStore.load(loaded.text.length()));
     }
 
     private LinearLayout createNavigation() {
@@ -180,7 +183,6 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
     }
     @Override protected void onSaveInstanceState(Bundle state){
         state.putBoolean(KEY_READING,reading);
-        if(reading) state.putInt(KEY_OFFSET,reader.getOffset());
         super.onSaveInstanceState(state);
     }
     @Override protected void onDestroy(){

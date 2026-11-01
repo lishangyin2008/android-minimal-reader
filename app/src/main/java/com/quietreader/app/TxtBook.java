@@ -5,6 +5,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -21,6 +22,14 @@ final class TxtBook {
     private static final Pattern COUNTRY_TAG = Pattern.compile(
             "^[\\[［【(（〔][^\\]］】)）〕]{1,10}[\\]］】)）〕][ \\t\\u3000]*");
     private static final String INDENT = "　　";
+    /** How far into the file metadata and the first chapter heading may appear. */
+    private static final int SCAN_CHARS = 200_000;
+    private static final Pattern TOC_PAGE_NOISE = Pattern.compile("^[\\s.·…\\-—]*\\d{1,4}[\\s.·…\\-—]*$");
+    private static final Pattern TOC_TRAILING_PAGE = Pattern.compile("[\\s.·…\\-—]*\\d{1,5}$");
+    private static final Pattern TOC_NUMBERED = Pattern.compile(
+            "^([0-9]{1,4}|[一二三四五六七八九十百]{1,6})[.、,．]\\s*\\S.{0,40}$");
+    private static final Pattern INFO_LINE = Pattern.compile(
+            "^(书名|作者|译者|出版社|连载状态|字数|章节数|书籍\\s*ID|书籍编号|来源|更新时间|下载时间|分类|标签|状态|简介|内容简介|最新章节|最后更新)[ \\t\\u3000]*[：:].*$");
 
     final String title, author;
     /** Paragraphs separated by a single '\n'; headings are unindented, body paragraphs start with a full-width indent. */
@@ -67,8 +76,20 @@ final class TxtBook {
                     .onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
                     .decode(ByteBuffer.wrap(data, offset, n - offset)).toString();
         } catch (CharacterCodingException notUtf8) {
-            return new String(data, offset, n - offset, Charset.forName("GB18030"));
+            return new String(data, offset, n - offset, fallbackCharset());
         }
+    }
+
+    /** GB18030 when the platform provides it, GBK otherwise; a few Android builds omit the former. */
+    private static Charset fallbackCharset() {
+        for (String name : new String[]{"GB18030", "GBK"}) {
+            try {
+                if (Charset.isSupported(name)) return Charset.forName(name);
+            } catch (IllegalArgumentException ignored) {
+                // Fall through to the next candidate.
+            }
+        }
+        return StandardCharsets.ISO_8859_1;
     }
 
     private static String normalize(String s) {
@@ -95,16 +116,51 @@ final class TxtBook {
         return new String[]{strip(name), ""};
     }
 
-    /** First standalone part/chapter marker inside the head; otherwise the line after the copyright notice. */
+    /**
+     * First standalone part/chapter marker that is not part of a table of contents; otherwise the
+     * line after the leading book-info block. Scans further than the metadata window so a long
+     * site preamble does not swallow the first chapter.
+     */
     private static int findReadingStart(String[] lines) {
-        int seen = 0, afterCopyright = 0;
-        for (int i = 0; i < lines.length && seen < HEAD_CHARS; i++) {
+        int seen = 0;
+        int afterInfo = 0;
+        boolean inInfo = true;
+        for (int i = 0; i < lines.length && seen < SCAN_CHARS; i++) {
             String line = strip(lines[i]);
             seen += lines[i].length() + 1;
+            if (line.isEmpty()) continue;
+            if (isTocMarker(line)) {
+                int j = i + 1;
+                while (j < lines.length && isTocEntry(strip(lines[j]))) j++;
+                return j < lines.length ? j : afterInfo;
+            }
             if (line.length() <= 50 && HEADING.matcher(line).matches()) return i;
-            if (line.startsWith("版权所有")) afterCopyright = i + 1;
+            if (inInfo) {
+                if (isInfoLine(line)) afterInfo = i + 1;
+                else inInfo = false;
+            }
         }
-        return afterCopyright;
+        return afterInfo;
+    }
+
+    private static boolean isTocMarker(String line) {
+        String compact = line.replace(" ", "").replace("\u3000", "").toLowerCase(Locale.ROOT);
+        return compact.equals("目录") || compact.equals("contents") || compact.equals("目次");
+    }
+
+    /** A table-of-contents row: blank, a bare page number, a trailing-page-numbered heading, or "1. 标题". */
+    private static boolean isTocEntry(String line) {
+        if (line.isEmpty()) return true;
+        if (TOC_PAGE_NOISE.matcher(line).matches()) return true;
+        String withoutPage = TOC_TRAILING_PAGE.matcher(line).replaceFirst("").trim();
+        if (!withoutPage.isEmpty() && withoutPage.length() <= 50 && HEADING.matcher(withoutPage).matches()) return true;
+        return TOC_NUMBERED.matcher(line).matches();
+    }
+
+    private static boolean isInfoLine(String line) {
+        if (line.startsWith("版权所有") || line.startsWith("侵权") || line.startsWith("免责声明")) return true;
+        if (line.length() > 60) return false;
+        return INFO_LINE.matcher(line).matches();
     }
 
     private static String buildText(String[] lines, int first) {

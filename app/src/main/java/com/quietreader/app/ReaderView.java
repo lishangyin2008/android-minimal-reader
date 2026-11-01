@@ -10,15 +10,26 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.accessibility.AccessibilityNodeInfo;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Paginated plain-text page view. Draws one page at a time; page boundaries are computed lazily on a
  * background thread from the real view size, and the reading position is kept as a character offset.
+ * No persistent chrome: the page indicator stays hidden until the middle of the page is tapped.
  */
 @android.annotation.SuppressLint("ViewConstructor") // Programmatic view requires palette and listener.
 final class ReaderView extends View implements PaginationTask.Callback {
     interface Listener { void onPositionChanged(int offset, float fraction); }
+
+    /** One daemon worker for all instances: size changes queue up instead of spawning threads. */
+    private static final ExecutorService PAGINATOR = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "paginate");
+        thread.setDaemon(true);
+        thread.setPriority(Thread.NORM_PRIORITY - 1);
+        return thread;
+    });
 
     private final Palette colors;
     private final Listener listener;
@@ -33,9 +44,10 @@ final class ReaderView extends View implements PaginationTask.Callback {
     private int pageCount, page;
     private boolean complete;
     private PageLayout pageLayout;    // main-thread layout used for drawing
-    private float padX, contentTop, contentWidth, contentHeight, titleBaseline, footerBaseline;
+    private float padX, contentTop, contentWidth, contentHeight, footerBaseline;
     private float downX, downY;
     private boolean tracking;
+    private boolean chromeVisible;    // page indicator is hidden by default; middle tap toggles it
 
     ReaderView(Context context, Palette colors, Listener listener) {
         super(context); this.colors = colors; this.listener = listener;
@@ -79,11 +91,10 @@ final class ReaderView extends View implements PaginationTask.Callback {
         int w = getWidth(), h = getHeight();
         if (text.isEmpty() || w <= 0 || h <= 0) { invalidate(); return; }
         padX = 28 * density;
-        contentTop = 56 * density;
-        titleBaseline = 34 * density;
-        footerBaseline = h - 26 * density;
+        contentTop = 32 * density;
+        footerBaseline = h - 16 * density;
         contentWidth = Math.max(40 * density, w - 2 * padX);
-        contentHeight = Math.max(60 * density, h - contentTop - 64 * density);
+        contentHeight = Math.max(60 * density, h - contentTop - 30 * density);
         body.setTextSize(18 * scaledDensity);
         Paint.FontMetrics fm = body.getFontMetrics();
         float lineHeight = (fm.descent - fm.ascent) + 6 * density;
@@ -92,8 +103,7 @@ final class ReaderView extends View implements PaginationTask.Callback {
         pageLayout = new PageLayout(body, contentWidth, contentHeight, lineHeight, gap, baseline);
         // The worker owns a private Paint: Paint is not safe to measure from two threads at once.
         PageLayout worker = new PageLayout(new TextPaint(body), contentWidth, contentHeight, lineHeight, gap, baseline);
-        Thread thread = new Thread(new PaginationTask(text, worker, anchor, generation, mine, this), "paginate");
-        thread.setDaemon(true); thread.setPriority(Thread.NORM_PRIORITY - 1); thread.start();
+        PAGINATOR.execute(new PaginationTask(text, worker, anchor, generation, mine, this));
         invalidate();
     }
 
@@ -131,12 +141,6 @@ final class ReaderView extends View implements PaginationTask.Callback {
 
     @Override protected void onDraw(Canvas c) {
         c.drawColor(colors.paper);
-        chrome.setTextAlign(Paint.Align.LEFT);
-        String head = title;
-        float room = getWidth() - 2 * padX;
-        int fit = chrome.breakText(head, true, room, null);
-        if (fit < head.length()) head = head.substring(0, Math.max(0, fit - 1)) + "…";
-        c.drawText(head, padX, titleBaseline, chrome);
         chrome.setTextAlign(Paint.Align.CENTER);
         if (pageLayout == null || pageCount == 0) {
             c.drawText("正在排版…", getWidth() / 2f, footerBaseline, chrome);
@@ -145,8 +149,11 @@ final class ReaderView extends View implements PaginationTask.Callback {
         for (int i = 0; i < pageLayout.count; i++) {
             c.drawText(text, pageLayout.starts[i], pageLayout.ends[i], padX, contentTop + pageLayout.baselines[i], body);
         }
-        String indicator = (page + 1) + (complete ? " / " + pageCount : "");
-        c.drawText(indicator, getWidth() / 2f, footerBaseline, chrome);
+        if (chromeVisible) {
+            String indicator = (page + 1) + (complete ? " / " + pageCount : "")
+                    + "  ·  " + Math.round(getFraction() * 100) + "%";
+            c.drawText(indicator, getWidth() / 2f, footerBaseline, chrome);
+        }
     }
 
     @android.annotation.SuppressLint("ClickableViewAccessibility") // Taps and swipes are mirrored by accessibility scroll actions.
@@ -165,7 +172,9 @@ final class ReaderView extends View implements PaginationTask.Callback {
                     goTo(page + (dx < 0 ? 1 : -1));
                 } else if (Math.max(Math.abs(dx), Math.abs(dy)) <= touchSlop) {
                     float x = event.getX() / Math.max(1, getWidth());
-                    if (x < .35f) goTo(page - 1); else if (x > .65f) goTo(page + 1);
+                    if (x < .35f) { chromeVisible = false; goTo(page - 1); }
+                    else if (x > .65f) { chromeVisible = false; goTo(page + 1); }
+                    else { chromeVisible = !chromeVisible; invalidate(); }
                     performClick();
                 }
                 return true;
