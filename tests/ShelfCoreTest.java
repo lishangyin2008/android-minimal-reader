@@ -1,5 +1,9 @@
 package com.quietreader.app;
 
+/**
+ * Direction-lock and tap-policy checks for the archive shelf. Geometry/motion maths now live in
+ * ShelfWaveModelTest and ShelfWaveScrollerTest.
+ */
 public final class ShelfCoreTest {
     private static int checks;
 
@@ -14,57 +18,9 @@ public final class ShelfCoreTest {
     }
 
     public static void main(String[] args) {
-        thicknessCurve();
-        variableWidthGeometry();
         directionLock();
         tapPolicy();
         System.out.println("PASS: " + checks + " shelf core checks");
-    }
-
-    private static void thicknessCurve() {
-        near(SpineMetrics.normalized(-1), 0, 0, "negative characters clamp to zero");
-        near(SpineMetrics.normalized(0), 0, 0, "empty book uses minimum spine");
-        near(SpineMetrics.normalized(1_500_000), 1, .0001f, "ceiling reaches full thickness");
-        near(SpineMetrics.normalized(Long.MAX_VALUE), 1, .0001f, "huge books stay clamped");
-        float shortBook = SpineMetrics.normalized(10_000);
-        float novel = SpineMetrics.normalized(165_449);
-        check(shortBook > 0 && novel > shortBook && novel < 1, "curve is monotonic and saturating");
-        near(SpineMetrics.homeDepthDp(0), 9, 0, "home minimum is 9dp");
-        near(SpineMetrics.homeDepthDp(1), 27, 0, "home maximum is 27dp");
-        near(SpineMetrics.shelfWidthDp(0), 28, 0, "shelf minimum is 28dp");
-        near(SpineMetrics.shelfWidthDp(1), 52, 0, "shelf maximum is 52dp");
-        check(SpineMetrics.homeDepthDp(novel) > SpineMetrics.homeDepthDp(shortBook),
-                "longer text produces a deeper home spine");
-    }
-
-    private static void variableWidthGeometry() {
-        ShelfGeometry geometry = new ShelfGeometry();
-        geometry.set(new float[]{28, 52, 40}, 3, 16, 14);
-        near(geometry.stop(0), 0, 0, "first centre stop");
-        near(geometry.stop(1), 56, 0, "first variable-width pitch");
-        near(geometry.stop(2), 118, 0, "second variable-width pitch");
-        check(geometry.nearest(28) == 0, "halfway tie is deterministic");
-        check(geometry.nearest(29) == 1, "past halfway selects next book");
-        near(geometry.weight(0, 0), 1, 0, "settled book remains fully raised");
-        near(geometry.weight(1, 56), 1, 0, "next settled book remains raised");
-        near(geometry.weight(0, 28), .5f, .0001f, "first book lifts continuously at midpoint");
-        near(geometry.weight(1, 28), .5f, .0001f, "second book shares midpoint lift");
-        near(geometry.rubber(-100, 36), -35, .0001f, "left overscroll is damped and capped");
-        near(geometry.rubber(300, 36), 154, .0001f, "right overscroll is damped and capped");
-        check(geometry.flingTarget(0, -450, 3500, .12f) == 1,
-                "leftward finger fling advances to the next book");
-        check(geometry.flingTarget(118, -8000, 3500, .12f) == 2,
-                "outward fling clamps at the final book");
-
-        float[] polygon = new float[12], bounds = new float[4];
-        geometry.silhouette(0, 0, 100, 20, 220, 18, polygon);
-        geometry.bounds(polygon, bounds);
-        near(bounds[0], 86, .001f, "front left is centred from real width");
-        near(bounds[2], 123.24f, .01f, "projected right edge uses shared depth vector");
-        near(bounds[1], -2.2f, .01f, "top face recedes upward");
-        check(ShelfGeometry.contains(polygon, 100, 100), "front-face point hits silhouette");
-        check(ShelfGeometry.contains(polygon, 118, 5), "top/side projected point hits silhouette");
-        check(!ShelfGeometry.contains(polygon, 40, 100), "outside point misses silhouette");
     }
 
     private static void directionLock() {

@@ -1,0 +1,41 @@
+# 第三方来源与许可说明 / NOTICE
+
+本文件记录项目中移植自第三方开源项目的部分，以及随之而来的许可义务。
+**本文件不改变本仓库自身的许可；仓库整体许可由仓库所有者决定。**
+
+## 1. 书架视图（ArchiveFileCarousel 移植）
+
+- 来源项目：**Wenku8_Flutter**（轻小说文库 · Wenku8 Flutter）
+- 仓库：https://github.com/mikufoxxx/Wenku8_Flutter
+- 参考提交：`3e61714597a17187ee818305e8393082c9a4ca60`（2026-11-01）
+- 参考文件：
+  - `lib/archive_shelf_geometry.dart`
+  - `lib/archive_wave.dart`（`_WavePose`、`ArchiveShelfSceneRender`、`_BookVolume`、`_ArchiveSnapPhysics`）
+  - `lib/archive_scroll_simulation.dart`
+  - `lib/archive_design.dart`、`lib/archive_spine_title.dart`（配色与竖排书名思路）
+- 原作者版权归原作者所有。
+
+### 许可
+
+该仓库根目录 `LICENSE` 为 **GNU GPL v2 或更高版本**（GPL-2.0-or-later），`README` 另有 GPLv3 文字说明；
+**以根目录 LICENSE 为准**。两份声明不完全一致，如将来对外分发，建议向作者书面确认许可版本。
+
+### 本项目做了什么
+
+将上述 Dart 文件中的**几何公式、投影常量、姿态权重与滚动物理参数**逐条翻译为 Java：
+
+- `app/src/main/java/com/quietreader/app/ShelfWaveModel.java`
+- `app/src/main/java/com/quietreader/app/ShelfWaveRenderer.java`
+- `app/src/main/java/com/quietreader/app/ShelfWaveScroller.java`
+
+并适配本项目的书籍数据模型、配色面板、手势与无障碍。该翻译属于**衍生作品**，受原许可约束。
+
+### 许可义务（摘要，非法律意见）
+
+- 仅本地编译自用、不对外分发：GPL 不限制运行与内部修改，无源码披露义务。
+- 一旦对外分发（包括发给他人安装、内测、上架应用商店）：整个应用需按 GPL 兼容条款发布，并随附完整对应源码与构建脚本；不得附加与 GPL 冲突的限制。
+- 无论是否分发，均应保留：原作者版权声明、许可声明、来源 URL 与提交号、修改说明（本文件即修改说明之一）。
+
+### 未复制的内容
+
+未复制其 Flutter/Dart 源码文件、图片资源或字体；书架封面由本项目 `CoverArt.java` 程序化生成。

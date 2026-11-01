@@ -14,6 +14,10 @@ import android.view.animation.PathInterpolator;
 @android.annotation.SuppressLint("ViewConstructor") // Programmatic scene requires palette and interaction owner.
 final class HomeSceneView extends View {
     interface Listener { void onGrab(); void onDrag(float progress); void onRelease(boolean open); void onOpen(); void onShelf(); }
+    /** Uniform physical spine depth in dp; no longer derived from the book's length. */
+    private static final float HOME_SPINE_DEPTH_DP = 14f;
+    /** Depth vector shared with the shelf: back edge recedes right and up. */
+    private static final float DEPTH_X = .66f, DEPTH_Y = -.30f;
     private final Palette colors;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Path path = new Path();
@@ -76,10 +80,9 @@ final class HomeSceneView extends View {
             left=(w-dp(68)-coverW)*.5f;
             top=Math.max(dp(26),h*.12f);
         }
-        // Spine depth follows book length. The back edge recedes left and up along the shelf's depth
-        // vector; the cover slides right so a thicker spine widens instead of crowding the margin.
-        float depth=dp(SpineMetrics.homeDepthDp(SpineMetrics.normalized(bookData.readableChars)));
-        depthX=depth*ShelfGeometry.DEPTH_X; depthY=-depth*ShelfGeometry.DEPTH_Y;
+        // Uniform spine depth: thickness is a property of the physical book, not of how much text it
+        // holds, so home and shelf agree and every book reads as the same object.
+        depthX=dp(HOME_SPINE_DEPTH_DP)*DEPTH_X; depthY=-dp(HOME_SPINE_DEPTH_DP)*DEPTH_Y;
         left+=w>h?depthX:depthX*.5f;
         book.set(left,top,left+coverW,top+coverH);
     }

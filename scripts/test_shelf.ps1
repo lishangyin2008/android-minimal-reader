@@ -1,17 +1,25 @@
+# Shelf tests: physics/geometry (ShelfWaveModel, ShelfWaveScroller), direction lock and tap policy.
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $javaRoot = if ($env:JAVA_HOME) { $env:JAVA_HOME } else { Join-Path $projectRoot '.tools\jdk' }
 Push-Location $projectRoot
 try {
+    $app = 'app\src\main\java\com\quietreader\app'
     $sources = @(
-        'app\src\main\java\com\quietreader\app\SpineMetrics.java',
-        'app\src\main\java\com\quietreader\app\ShelfGeometry.java',
-        'app\src\main\java\com\quietreader\app\ShelfGesture.java',
-        'app\src\main\java\com\quietreader\app\ShelfTapPolicy.java',
-        'tests\ShelfCoreTest.java'
+        "$app\ShelfWaveModel.java",
+        "$app\ShelfWaveScroller.java",
+        "$app\ShelfGesture.java",
+        "$app\ShelfTapPolicy.java",
+        'tests\ShelfCoreTest.java',
+        'tests\ShelfWaveModelTest.java',
+        'tests\ShelfWaveScrollerTest.java'
     )
     & (Join-Path $javaRoot 'bin\javac.exe') -encoding UTF-8 -d '.tools\shelf-tests' @sources
-    if ($LASTEXITCODE -ne 0) { throw 'Shelf core test compilation failed' }
+    if ($LASTEXITCODE -ne 0) { throw 'Shelf test compilation failed' }
+    & (Join-Path $javaRoot 'bin\java.exe') -cp '.tools\shelf-tests' com.quietreader.app.ShelfWaveModelTest
+    if ($LASTEXITCODE -ne 0) { throw 'Shelf model tests failed' }
+    & (Join-Path $javaRoot 'bin\java.exe') -cp '.tools\shelf-tests' com.quietreader.app.ShelfWaveScrollerTest
+    if ($LASTEXITCODE -ne 0) { throw 'Shelf scroller tests failed' }
     & (Join-Path $javaRoot 'bin\java.exe') -cp '.tools\shelf-tests' com.quietreader.app.ShelfCoreTest
     if ($LASTEXITCODE -ne 0) { throw 'Shelf core tests failed' }
 } finally { Pop-Location }
