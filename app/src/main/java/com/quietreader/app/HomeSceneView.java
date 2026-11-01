@@ -8,7 +8,7 @@ import android.view.accessibility.AccessibilityNodeInfo;
 /** Native scene: cached cover artwork, independent paper block and hinged cover. */
 @android.annotation.SuppressLint("ViewConstructor") // Programmatic scene requires palette and interaction owner.
 final class HomeSceneView extends View {
-    interface Listener { void onGrab(); void onDrag(float progress); void onRelease(boolean open); void onOpen(); }
+    interface Listener { void onGrab(); void onDrag(float progress); void onRelease(boolean open); void onOpen(); void onShelf(); }
     private final Palette colors;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Path path = new Path();
@@ -24,6 +24,7 @@ final class HomeSceneView extends View {
     private int pointer = -1;
     private float progress;
     private float readingFraction;
+    private float downX, downY;
     private boolean tracking;
     private final float density;
 
@@ -95,24 +96,15 @@ final class HomeSceneView extends View {
         c.drawColor(colors.background);
         drawAtmosphere(c);
         float settle=smooth(Math.min(1,progress/.88f));
-        float thickness=dp(TxtBook.thicknessDp(bookData.readableChars));
         page.set(lerp(book.left,dp(22),settle),lerp(book.top,dp(18),settle),
-                lerp(book.right+thickness,getWidth()-dp(22),settle),
+                lerp(book.right,getWidth()-dp(22),settle),
                 lerp(book.bottom,getHeight()-dp(18),settle));
-        // Paper block and grounded shadow remain underneath the turning cover.
+        // Paper block sits under the turning cover only; the resting book shows no page-block thickness.
         paint.setColor(colors.paper);
-        paint.setShadowLayer(dp(18)+thickness*.32f,dp(3),dp(17),
-                colors.dark?0x78000000:0x38665137);
-        temp.set(page); temp.offset((thickness*.2f+dp(3))*(1-progress),dp(4)*(1-progress));
+        paint.setShadowLayer(dp(18),dp(3),dp(17),colors.dark?0x78000000:0x38665137);
+        temp.set(page); temp.offset(dp(3)*(1-progress),dp(4)*(1-progress));
         c.drawRoundRect(temp,dp(5),dp(5),paint); paint.clearShadowLayer();
         paint.setColor(colors.paper); c.drawRoundRect(page,dp(4),dp(4),paint);
-        // Page block on the right: only a couple of edge lines, a hint of paper rather than a countable stack.
-        paint.setColor(colors.dark?0xff5b6158:0xffdad7c9); paint.setStrokeWidth(dp(.6f));
-        int layers=thickness>dp(22)?3:2;
-        for(int i=1;i<=layers;i++) {
-            float edge=page.right-thickness+thickness*i/(layers+1f);
-            c.drawLine(edge,page.top+dp(8),edge,page.bottom-dp(5),paint);
-        }
         if(progress>.08f) {
             int alpha=(int)(Math.min(1,progress*2)*130);
             paint.setColor((alpha<<24)|(colors.muted&0xffffff)); paint.setStrokeWidth(dp(1));
@@ -213,6 +205,7 @@ final class HomeSceneView extends View {
         if(action==MotionEvent.ACTION_DOWN) {
             if(!book.contains(event.getX(),event.getY())) return false;
             listener.onGrab(); tracking=true; pointer=event.getPointerId(0);
+            downX=event.getX(); downY=event.getY();
             gesture.begin(event.getX(),event.getY(),book.width(),progress);
             velocity=VelocityTracker.obtain(); velocity.addMovement(event);
             return true;
@@ -230,6 +223,11 @@ final class HomeSceneView extends View {
             return true;
         }
         if(action==MotionEvent.ACTION_UP) {
+            float dx=event.getX(index)-downX, dy=event.getY(index)-downY;
+            // One direction, one meaning: a deliberate upward swipe opens the shelf instead of the book.
+            if(dy<-dp(64) && Math.abs(dy)>Math.abs(dx)*1.3f) {
+                cancelGesture(); listener.onRelease(false); listener.onShelf(); return true;
+            }
             velocity.computeCurrentVelocity(1000);
             boolean open=gesture.release(velocity.getXVelocity(pointer)/density);
             cancelGesture(); listener.onRelease(open); return true;

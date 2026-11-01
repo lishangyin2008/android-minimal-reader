@@ -95,17 +95,19 @@ final class ReaderView extends View implements PaginationTask.Callback {
         pageLayout = null;
         int w = getWidth(), h = getHeight();
         if (text.isEmpty() || w <= 0 || h <= 0) { invalidate(); return; }
+        boolean landscape = w > h;
         padX = Math.min(28 * density, w * .075f);
-        contentTop = 32 * density;
-        footerBaseline = h - 16 * density;
+        // Reading goes edge to edge: landscape keeps only a hair of margin top and bottom.
+        contentTop = (landscape ? 14 : 32) * density;
+        footerBaseline = h - (landscape ? 6 : 16) * density;
         // Cap the measure so a tablet line never stretches past a comfortable reading width.
         contentWidth = Math.min(Math.max(40 * density, w - 2 * padX), 640 * density);
         contentLeft = (w - contentWidth) / 2f;
-        contentHeight = Math.max(60 * density, h - contentTop - 30 * density);
+        contentHeight = Math.max(60 * density, h - contentTop - (landscape ? 18 : 30) * density);
         float candidateGutter = Math.max(18 * density, w * .04f);
         float candidateColumn = (contentWidth - candidateGutter) / 2f;
         // Two columns only pay off when each column still holds a comfortable line (~16+ characters).
-        twoPage = w > h && candidateColumn >= 300 * density;
+        twoPage = landscape && candidateColumn >= 300 * density;
         gutter = twoPage ? candidateGutter : 0f;
         columnWidth = twoPage ? candidateColumn : contentWidth;
         // Honour the system font scale up to 1.3x; beyond that small screens lose too many characters per line.
