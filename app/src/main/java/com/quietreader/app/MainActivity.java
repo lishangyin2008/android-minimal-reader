@@ -34,7 +34,13 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
             "books/纸上还乡 - 林间.txt",
             "books/潮汐图书馆 - 白露.txt",
             "books/慢城手记 - 周迟.txt",
-            "books/旧巷灯火 - 顾南.txt"
+            "books/旧巷灯火 - 顾南.txt",
+            "books/星河邮差 - 纸间示例.txt",
+            "books/雨停之前 - 纸间示例.txt",
+            "books/山海小站 - 纸间示例.txt",
+            "books/风从麦田来 - 纸间示例.txt",
+            "books/一间修理铺 - 纸间示例.txt",
+            "books/月下观测手册 - 纸间示例.txt"
     };
 
     private FrameLayout root, stage;
@@ -87,7 +93,9 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
             Book book=current;
             if(store!=null&&book!=null) io.execute(()->store.savePosition(book.id,offset));
         });
-        stage.addView(reader,new FrameLayout.LayoutParams(-1,-1));
+        eightbitlab.com.blurview.BlurTarget readerBackdrop = new eightbitlab.com.blurview.BlurTarget(this);
+        readerBackdrop.addView(reader,new FrameLayout.LayoutParams(-1,-1));
+        stage.addView(readerBackdrop,new FrameLayout.LayoutParams(-1,-1));
         scene=new HomeSceneView(this,palette,this); stage.addView(scene,new FrameLayout.LayoutParams(-1,-1));
         shelf=new ShelfView(this,palette,this);
         shelf.setVisibility(View.GONE);
@@ -156,7 +164,7 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
     private void applyBook(Book book,TxtBook text) {
         current=book; currentText=text;
         scene.setBook(text);
-        reader.setBook(text.title,text.text,book==null?0:book.lastOffset);
+        reader.setBook(text.title,text.text,book==null?0:book.lastOffset,book==null?-1:book.id);
         shelf.setBooks(books,book==null?-1:book.id);
         refreshReadingFraction();
     }
@@ -478,7 +486,9 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
     // ---------------------------------------------------------------- lifecycle
 
     private void goBack(){
-        if(scene!=null&&scene.isFlying()) {
+        if(reader!=null&&reader.handleControlsBack()) {
+            return;
+        } else if(scene!=null&&scene.isFlying()) {
             scene.cancelFly();
             reading=false;showCommittedState();
         } else if(reading||scene.getProgress()>0||animation!=null) {

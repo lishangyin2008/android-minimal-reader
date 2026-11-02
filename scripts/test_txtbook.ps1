@@ -22,8 +22,10 @@ $fixture = Join-Path $ProjectRoot 'app\src\main\assets\current_book.txt'
 Push-Location $ProjectRoot
 try {
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-    & (Join-Path $javaRoot 'bin\javac.exe') -encoding UTF-8 -d $OutDir 'app\src\main\java\com\quietreader\app\TxtBook.java' $TestFile
+    & (Join-Path $javaRoot 'bin\javac.exe') -encoding UTF-8 -d $OutDir 'app\src\main\java\com\quietreader\app\TxtBook.java' 'app\src\main\java\com\quietreader\app\ChapterIndex.java' 'tests\ChapterIndexTest.java' $TestFile
     if ($LASTEXITCODE -ne 0) { throw 'TxtBook test compilation failed' }
     & (Join-Path $javaRoot 'bin\java.exe') '-Dfile.encoding=UTF-8' '-Dstdout.encoding=UTF-8' '-Dstderr.encoding=UTF-8' -cp $OutDir 'com.quietreader.app.TxtBookTest' $fixture
     if ($LASTEXITCODE -ne 0) { throw 'TxtBook tests failed' }
+    & (Join-Path $javaRoot 'bin\java.exe') '-Dfile.encoding=UTF-8' -cp $OutDir 'com.quietreader.app.ChapterIndexTest' 'app/src/main/assets/books'
+    if ($LASTEXITCODE -ne 0) { throw 'Chapter index tests failed' }
 } finally { Pop-Location }

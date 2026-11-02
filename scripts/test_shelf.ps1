@@ -10,6 +10,8 @@ try {
         "$app\ShelfWaveScroller.java",
         "$app\ShelfGesture.java",
         "$app\ShelfTapPolicy.java",
+        "$app\ShelfGridModel.java",
+        'tests\ShelfGridModelTest.java',
         'tests\ShelfCoreTest.java',
         'tests\ShelfWaveModelTest.java',
         'tests\ShelfWaveScrollerTest.java'
@@ -22,4 +24,6 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Shelf scroller tests failed' }
     & (Join-Path $javaRoot 'bin\java.exe') -cp '.tools\shelf-tests' com.quietreader.app.ShelfCoreTest
     if ($LASTEXITCODE -ne 0) { throw 'Shelf core tests failed' }
+    & (Join-Path $javaRoot 'bin\java.exe') -cp '.tools\shelf-tests' com.quietreader.app.ShelfGridModelTest
+    if ($LASTEXITCODE -ne 0) { throw 'Shelf grid tests failed' }
 } finally { Pop-Location }

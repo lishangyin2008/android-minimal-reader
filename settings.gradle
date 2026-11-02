@@ -7,3 +7,5 @@ dependencyResolutionManagement {
 }
 rootProject.name = 'QuietReader'
 include ':app'
+include ':blurview'
+project(':blurview').projectDir = file('third_party/blurview')
