@@ -29,13 +29,18 @@ import java.util.Map;
  */
 @android.annotation.SuppressLint("ViewConstructor") // Programmatic view requires palette and interaction owner.
 final class ShelfView extends View {
-    interface Listener { void onOpen(long bookId); void onClose(); }
+    interface Listener {
+        void onOpen(long bookId);
+        void onClose();
+        /** The centred book changed (drag, tap or accessibility step). */
+        void onFocus(long bookId);
+    }
 
     /** Cover bitmaps are generated once per book and cached; sized for the pulled-forward cover. */
     private static final int COVER_PX = 512;
     private static final float LABEL_SIZE_DP = 10f;
     private static final String ELLIPSIS = "…";
-    private static final String EMPTY_HINT = "书架还是空的 · 点 + 导入";
+    private String emptyHint = "书架还是空的 · 点 + 导入";
 
     private final Palette colors;
     private final Listener listener;
@@ -65,6 +70,21 @@ final class ShelfView extends View {
     private int headerTarget;
     private ValueAnimator modeAnimator;
     private static final int ACTION_MODE = 0x01020001;
+    private static final String DISPLAY_PREFS = "shelf_display";
+    private static final String KEY_FLAT = "flat";
+    /** Space the host keeps for its own chrome: books are centred between these two edges. */
+    private int insetTop, insetBottom;
+    private String groupTitle = "";
+    private final Paint titlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    /**
+     * Several shelves can be alive at once (one per group); the 立体/平面 choice lives in
+     * SharedPreferences, so every shelf follows a toggle made on any of them. Held in a field
+     * because SharedPreferences keeps its listeners weakly.
+     */
+    private final android.content.SharedPreferences.OnSharedPreferenceChangeListener displayListener =
+            (prefs, key) -> {
+                if (KEY_FLAT.equals(key)) applyFlat(prefs.getBoolean(KEY_FLAT, false), false);
+            };
 
     /** Advances the scroller on the UI thread; one instance, reused. */
     private final Runnable frame = new Runnable() {
@@ -88,8 +108,9 @@ final class ShelfView extends View {
         this.renderer = new ShelfWaveRenderer(colors);
         this.gesture = new ShelfGesture(touchSlop, density);
         this.gridScroller = new OverScroller(context);
-        flat = context.getSharedPreferences("shelf_display", Context.MODE_PRIVATE).getBoolean("flat", false);
+        flat = context.getSharedPreferences(DISPLAY_PREFS, Context.MODE_PRIVATE).getBoolean(KEY_FLAT, false);
         modeProgress = flat ? 1f : 0f;
+        titlePaint.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
         labelPaint.setTypeface(sans);
         labelPaint.setTextAlign(Paint.Align.CENTER);
         setClickable(true);
@@ -123,7 +144,7 @@ final class ShelfView extends View {
                 if (!present) iterator.remove();
             }
         }
-        model.configure(books.size(), getWidth(), getHeight(), density);
+        model.configure(books.size(), getWidth(), modelHeight(), density);
         configureGrid();
         scroller.setCount(books.size());
         scroller.setFocus(selected);
@@ -156,7 +177,7 @@ final class ShelfView extends View {
             return new RectF(grid.x(index), grid.y(index, gridScroll),
                     grid.x(index) + grid.coverWidth, grid.y(index, gridScroll) + grid.coverHeight);
         }
-        model.configure(books.size(), getWidth(), getHeight(), density);
+        model.configure(books.size(), getWidth(), modelHeight(), density);
         model.move(scroller.position());
         RectF out = new RectF();
         if (!renderer.bounds(model, books, 0f, 0f, density, index, out)) return null;
@@ -169,21 +190,83 @@ final class ShelfView extends View {
         return -1;
     }
 
+    /** Height the books may use: the view minus the host's top and bottom chrome. */
+    private int modelHeight() {
+        return Math.max(1, getHeight() - insetTop - insetBottom);
+    }
+
     private float verticalOffset() {
-        return (getHeight() - model.rowHeight()) * .5f;
+        return insetTop + (modelHeight() - model.rowHeight()) * .5f;
+    }
+
+    /** Reserves room (in px) for the header strip above and the info panel below the books. */
+    void setContentInsets(int topPx, int bottomPx) {
+        int top = Math.max(0, topPx), bottom = Math.max(0, bottomPx);
+        if (top == insetTop && bottom == insetBottom) return;
+        insetTop = top;
+        insetBottom = bottom;
+        model.configure(books.size(), getWidth(), modelHeight(), density);
+        gridScroller.forceFinished(true);
+        configureGrid();
+        invalidate();
+    }
+
+    /** Large faint group name drawn behind the books. */
+    void setGroupTitle(String title) {
+        String next = title == null ? "" : title;
+        if (next.equals(groupTitle)) return;
+        groupTitle = next;
+        invalidate();
+    }
+
+    /**
+     * Centres a book without telling the listener (the host already knows). No-op for unknown ids
+     * and when the book is already centred, so repeated calls never restart the animation.
+     */
+    void focusBook(long bookId) {
+        int index = indexOf(bookId);
+        if (index < 0 || index == scroller.focus()) return;
+        stopFrames();
+        scroller.setFocus(index);
+        lastTick = index;
+        if (flat) revealFocusedCover();
+        updateContentDescription();
+        invalidate();
+    }
+
+    private float gridBottom() {
+        return getHeight() - insetBottom;
     }
 
     // ------------------------------------------------------------------ drawing
 
     @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
-        model.configure(books.size(), w, h, density);
+        model.configure(books.size(), w, modelHeight(), density);
         gridScroller.forceFinished(true);
         configureGrid();
+    }
+
+    /** Group name, low contrast, under the host's header strip and behind every book. */
+    private void drawGroupTitle(Canvas c) {
+        if (groupTitle.isEmpty()) return;
+        float size = dp(56);
+        titlePaint.setTextSize(size);
+        titlePaint.setColor(colors.muted);
+        titlePaint.setAlpha(colors.dark ? 46 : 52);
+        float maxWidth = getWidth() - dp(48);
+        String text = groupTitle;
+        while (text.length() > 1 && titlePaint.measureText(text) > maxWidth) {
+            text = text.substring(0, text.length() - 1);
+        }
+        if (text.length() < groupTitle.length()) text = text.substring(0, Math.max(1, text.length() - 1)) + ELLIPSIS;
+        float baseline = Math.max(dp(76), insetTop) + size * .95f;
+        c.drawText(text, dp(22), baseline, titlePaint);
     }
 
     @Override protected void onDraw(Canvas c) {
         int w = getWidth(), h = getHeight();
         if (w <= 0 || h <= 0) return;
+        drawGroupTitle(c);
         if (books.isEmpty()) { drawEmpty(c, w, h); drawHeader(c); return; }
         if (modeProgress < 1f) {
             int layer = c.saveLayerAlpha(0, 0, w, h, Math.round(255 * (1f - modeProgress)));
@@ -201,19 +284,24 @@ final class ShelfView extends View {
     }
 
     private void drawArchive(Canvas c) {
-        int w = getWidth(), h = getHeight();
-        model.configure(books.size(), w, h, density);
+        int w = getWidth();
+        model.configure(books.size(), w, modelHeight(), density);
         model.move(scroller.position());
         c.save();
         c.translate(0f, verticalOffset() + closePull);
         renderer.draw(c, model, books, 0f, 0f, density, coverSource);
         c.restore();
-        drawLabel(c);
+        // Title and author now live in the fixed bottom-left panel (Compose), not under the book.
     }
 
     private void configureGrid() {
-        grid.configure(books.size(), getWidth(), getHeight(), density);
+        grid.configure(books.size(), getWidth(), Math.max(1, getHeight()), density, insetTop, insetBottom);
         gridScroll = grid.clamp(gridScroll);
+    }
+
+    /** Lower edge of the host's header: nothing of the flat grid is drawn or hit above it. */
+    private float headerBottom() {
+        return Math.max(dp(76), insetTop);
     }
 
     private void revealFocusedCover() {
@@ -221,20 +309,20 @@ final class ShelfView extends View {
         int focus = scroller.focus();
         if (focus < 0 || focus >= books.size()) return;
         float y = grid.y(focus, gridScroll);
-        if (y < dp(94)) gridScroll -= dp(94) - y;
-        else if (y + grid.coverHeight > getHeight())
-            gridScroll += y + grid.coverHeight - getHeight() + dp(40);
+        if (y < grid.top) gridScroll -= grid.top - y;
+        else if (y + grid.coverHeight > gridBottom())
+            gridScroll += y + grid.coverHeight - gridBottom() + dp(40);
         gridScroll = grid.clamp(gridScroll);
     }
 
     private void drawGrid(Canvas c) {
         configureGrid();
         int saved = c.save();
-        c.clipRect(0, dp(76), getWidth(), getHeight());
+        c.clipRect(0, headerBottom(), getWidth(), gridBottom());
         c.translate(0, closePull);
         for (int i = 0; i < books.size(); i++) {
             float y = grid.y(i, gridScroll);
-            if (y > getHeight() || y + grid.rowHeight < dp(76)) continue;
+            if (y > gridBottom() || y + grid.rowHeight < headerBottom()) continue;
             Book book = books.get(i);
             scratch.set(grid.x(i), y, grid.x(i) + grid.coverWidth, y + grid.coverHeight);
             surfacePaint.setColor(colors.dark ? 0x35000000 : 0x16665137);
@@ -282,7 +370,16 @@ final class ShelfView extends View {
         labelPaint.setTextAlign(Paint.Align.CENTER);
     }
 
+    /** A tap on the 立体/平面 switch of this shelf. */
     private void setFlat(boolean value) {
+        applyFlat(value, true);
+    }
+
+    /**
+     * Switches mode. {@code byUser} is true for the shelf that was touched: it writes the shared
+     * preference (which tells every other shelf), vibrates and announces. Followers only animate.
+     */
+    private void applyFlat(boolean value, boolean byUser) {
         if (flat == value) return;
         stopFrames();
         gridScroller.forceFinished(true);
@@ -294,7 +391,6 @@ final class ShelfView extends View {
         flat = value;
         if (flat) revealFocusedCover();
         else pump();
-        getContext().getSharedPreferences("shelf_display", Context.MODE_PRIVATE).edit().putBoolean("flat", flat).apply();
         if (modeAnimator != null) modeAnimator.cancel();
         float scale = android.provider.Settings.Global.getFloat(getContext().getContentResolver(),
                 android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f);
@@ -306,9 +402,28 @@ final class ShelfView extends View {
             modeAnimator.addUpdateListener(animation -> { modeProgress = (float) animation.getAnimatedValue(); invalidate(); });
             modeAnimator.start();
         }
-        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
         updateContentDescription();
-        announceForAccessibility(flat ? "已切换平面书架" : "已切换立体书架");
+        if (byUser) {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            announceForAccessibility(flat ? "已切换平面书架" : "已切换立体书架");
+            // Last: this notifies the other shelves, which call applyFlat(value, false) inline.
+            getContext().getSharedPreferences(DISPLAY_PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_FLAT, flat).apply();
+        }
+    }
+
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        android.content.SharedPreferences prefs = getContext().getSharedPreferences(DISPLAY_PREFS, Context.MODE_PRIVATE);
+        prefs.registerOnSharedPreferenceChangeListener(displayListener);
+        // A shelf created or re-attached after a toggle elsewhere catches up without animating.
+        boolean stored = prefs.getBoolean(KEY_FLAT, false);
+        if (stored != flat) {
+            flat = stored;
+            modeProgress = flat ? 1f : 0f;
+            if (flat) revealFocusedCover();
+            updateContentDescription();
+            invalidate();
+        }
     }
 
     @Override public void computeScroll() {
@@ -322,7 +437,20 @@ final class ShelfView extends View {
         labelPaint.setTypeface(sans);
         labelPaint.setTextSize(dp(14));
         labelPaint.setColor(colors.muted);
-        c.drawText(EMPTY_HINT, w * .5f, h * .5f, labelPaint);
+        labelPaint.setTextAlign(Paint.Align.CENTER);
+        c.drawText(emptyHint, w * .5f, insetTop + modelHeight() * .5f + dp(6), labelPaint);
+    }
+
+    /** Text shown when the visible group has no books; the Compose chrome adds the group name. */
+    void setEmptyHint(String hint) {
+        emptyHint = hint == null ? "" : hint;
+        invalidate();
+    }
+
+    /** Id of the centred book, or -1 on an empty shelf. */
+    long focusedBookId() {
+        int focus = scroller.focus();
+        return focus >= 0 && focus < books.size() ? books.get(focus).id : -1L;
     }
 
     /** One quiet line under the centred book: 《title》· author. */
@@ -396,7 +524,7 @@ final class ShelfView extends View {
         if (flat) return onGridTouch(event);
         if (action == MotionEvent.ACTION_DOWN) {
             if (books.isEmpty()) return true;
-            model.configure(books.size(), getWidth(), getHeight(), density);
+            model.configure(books.size(), getWidth(), modelHeight(), density);
             wasSettled = !scroller.isAnimating() && atStop();
             stopFrames();
             tracking = true;
@@ -508,7 +636,7 @@ final class ShelfView extends View {
             closePull = 0;
             if (!gridDragging) {
                 int hit = grid.hit(x, y, gridScroll, books.size());
-                if (hit >= 0 && y >= dp(76)) {
+                if (hit >= 0 && y >= headerBottom() && y <= gridBottom()) {
                     scroller.setFocus(hit);
                     if (velocity != null) { velocity.recycle(); velocity = null; }
                     listener.onOpen(books.get(hit).id); return true;
@@ -582,6 +710,7 @@ final class ShelfView extends View {
         if (focus != lastTick) {
             if (lastTick >= 0) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
             lastTick = focus;
+            if (focus >= 0 && focus < books.size()) listener.onFocus(books.get(focus).id);
         } else if (!moving) {
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
         }
@@ -650,8 +779,8 @@ final class ShelfView extends View {
             configureGrid();
             float y = grid.y(target, gridScroll);
             float destination = gridScroll;
-            if (y < dp(94)) destination -= dp(94) - y;
-            else if (y + grid.coverHeight > getHeight()) destination += y + grid.coverHeight - getHeight() + dp(40);
+            if (y < grid.top) destination -= grid.top - y;
+            else if (y + grid.coverHeight > gridBottom()) destination += y + grid.coverHeight - gridBottom() + dp(40);
             gridScroller.startScroll(0, Math.round(gridScroll), 0, Math.round(grid.clamp(destination) - gridScroll), 240);
             postInvalidateOnAnimation();
         }
@@ -662,6 +791,8 @@ final class ShelfView extends View {
     }
 
     @Override protected void onDetachedFromWindow() {
+        getContext().getSharedPreferences(DISPLAY_PREFS, Context.MODE_PRIVATE)
+                .unregisterOnSharedPreferenceChangeListener(displayListener);
         stopFrames();
         gridScroller.forceFinished(true);
         if (modeAnimator != null) { modeAnimator.cancel(); modeProgress = flat ? 1f : 0f; }

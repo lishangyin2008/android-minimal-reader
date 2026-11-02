@@ -2,6 +2,8 @@
 .agent-tasks/
 .tools/
 .gradle/
+.kotlin/
+out/
 **/build/
 local.properties
 research/

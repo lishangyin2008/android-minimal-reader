@@ -20,11 +20,37 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-public final class MainActivity extends Activity implements HomeSceneView.Listener, ShelfView.Listener {
+public final class MainActivity extends androidx.activity.ComponentActivity
+        implements HomeSceneView.Listener, ShelfView.Listener, ShelfChromeListener {
+    /**
+     * Entry point for the book source feature. The shelf's "书源" button (and the home "更多" button)
+     * call {@link #openSources()}, which forwards here; set it once from onCreate or a feature wiring class.
+     */
+    interface SourcesHost { void onOpenSources(MainActivity host); }
+    private SourcesHost sourcesHost;
+    void setSourcesHost(SourcesHost host) { sourcesHost = host; }
+    void openSources() {
+        if(sourcesHost!=null) sourcesHost.onOpenSources(this); else showSources();
+    }
+
+    /** Text length and chapter heading offsets of one book, scanned off the main thread. */
+    private static final class TextStats {
+        final int length; final int[] chapterOffsets;
+        TextStats(int length,int[] chapterOffsets) { this.length=length; this.chapterOffsets=chapterOffsets; }
+        int chapterAt(int offset) {
+            int n=0;
+            for(int start:chapterOffsets) { if(start<=offset) n++; else break; }
+            return n;
+        }
+    }
     private static final String KEY_READING = "reading";
     private static final String KEY_SHELF = "shelf";
     private static final String KEY_BOOK = "book_id";
     private static final int REQUEST_IMPORT = 1001;
+    private static final int REQUEST_SOURCE_FILE = 1002;
+    private static final int MAX_SOURCE_FILE_BYTES = 256 * 1024;
+    /** The 书源 screen while it is shown over the app; null otherwise. */
+    private View sourceView;
     /** Import cap: a book bigger than this is refused before it is ever read into memory. */
     private static final int MAX_IMPORT_BYTES = 16 * 1024 * 1024;
     /** Bundled sample books, registered into the library on first run. */
@@ -43,9 +69,29 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
             "books/月下观测手册 - 纸间示例.txt"
     };
 
-    private FrameLayout root, stage;
+    private FrameLayout root, stage, shelfLayer;
     private HomeSceneView scene;
-    private ShelfView shelf;
+    /** One shelf per group, side by side in a HorizontalPager (Compose); {@link #pagerView} is its host view. */
+    private final ShelfPagerState pager = new ShelfPagerState();
+    private View pagerView;
+    private static final String PREFS_SHELF = "shelf_state";
+    private static final String KEY_GROUP = "group_id";
+    private long savedGroupId = Long.MIN_VALUE;
+    private final ShelfChromeState chrome = new ShelfChromeState();
+    private List<ShelfGroup> groups = new ArrayList<>();
+    private long currentGroupId = ShelfGroup.UNGROUPED_ID;
+    /** Book centred on the shelf right now; drives the info panel and "move to group". */
+    private long focusedId = -1;
+    private final ReadingSession session = new ReadingSession();
+    private long sessionBookId = -1;
+    private boolean resumed;
+    private final java.util.Map<Long,TextStats> stats = new java.util.HashMap<>();
+    private final java.util.Set<Long> scanning = new java.util.HashSet<>();
+    private final ExecutorService scanner = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "book-scan");
+        thread.setDaemon(true);
+        return thread;
+    });
     private ReaderView reader;
     private LinearLayout navigation;
     private Palette palette;
@@ -63,7 +109,6 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
         thread.setDaemon(true);
         return thread;
     });
-    private android.window.OnBackInvokedCallback backCallback;
     private final PathInterpolator ease = new PathInterpolator(.2f, .75f, .25f, 1);
 
     @Override public void onCreate(Bundle saved) {
@@ -97,9 +142,14 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
         readerBackdrop.addView(reader,new FrameLayout.LayoutParams(-1,-1));
         stage.addView(readerBackdrop,new FrameLayout.LayoutParams(-1,-1));
         scene=new HomeSceneView(this,palette,this); stage.addView(scene,new FrameLayout.LayoutParams(-1,-1));
-        shelf=new ShelfView(this,palette,this);
-        shelf.setVisibility(View.GONE);
-        stage.addView(shelf,new FrameLayout.LayoutParams(-1,-1));
+        pager.setInteractive(false);
+        pagerView=ShelfPagerFactory.create(this,palette,pager,this,this);
+        // The shelf pager (one Canvas shelf per group), then the Compose header row / info panel / group manager on top.
+        shelfLayer=new FrameLayout(this);
+        shelfLayer.addView(pagerView,new FrameLayout.LayoutParams(-1,-1));
+        shelfLayer.addView(ShelfChromeFactory.chrome(this,palette,chrome,this),new FrameLayout.LayoutParams(-1,-1));
+        shelfLayer.setVisibility(View.GONE);
+        stage.addView(shelfLayer,new FrameLayout.LayoutParams(-1,-1));
         navigation=createNavigation(); stage.addView(navigation,new FrameLayout.LayoutParams(dp(52),dp(128)));
         scene.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->placeNavigation());
         setContentView(root); root.requestApplyInsets();
@@ -109,10 +159,9 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
         restoreBookId=saved==null?-1:saved.getLong(KEY_BOOK,-1);
         showCommittedState();
         loadLibrary();
-        if(Build.VERSION.SDK_INT>=33) {
-            backCallback=()->goBack();
-            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,backCallback);
-        }
+        getOnBackPressedDispatcher().addCallback(this,new androidx.activity.OnBackPressedCallback(true) {
+            @Override public void handleOnBackPressed(){goBack();}
+        });
     }
 
     // ---------------------------------------------------------------- library
@@ -121,12 +170,15 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
         new Thread(() -> {
             BookStore created=null;
             List<Book> list=new ArrayList<>();
+            List<ShelfGroup> loadedGroups=new ArrayList<>();
+            loadedGroups.add(ShelfGroup.ungrouped());
             Book first=null;
             TxtBook text=TxtBook.error("请确认本地书籍文件可用");
             try {
                 created=new BookStore(this);
                 created.seedFromAssets(SEED_BOOKS);
                 list=created.list();
+                loadedGroups=created.listGroups();
                 if(!list.isEmpty()) {
                     first=restoreBookId>=0?byId(list,restoreBookId):null;
                     if(first==null) first=list.get(0);
@@ -141,9 +193,15 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
             List<Book> catalogue=list;
             BookStore opened=created;
             TxtBook parsed=text;
+            List<ShelfGroup> shelfGroups=loadedGroups;
             runOnUiThread(() -> {
                 if(isFinishing()||isDestroyed()) return;
-                store=opened; books=catalogue;
+                store=opened; books=catalogue; groups=shelfGroups;
+                // The selected shelf group survives restarts; only a first run follows the open book.
+                long storedGroup=getSharedPreferences(PREFS_SHELF,MODE_PRIVATE).getLong(KEY_GROUP,Long.MIN_VALUE);
+                if(storedGroup!=Long.MIN_VALUE&&hasGroup(storedGroup)) currentGroupId=storedGroup;
+                else if(picked!=null&&hasGroup(picked.groupId)) currentGroupId=picked.groupId;
+                savedGroupId=currentGroupId;
                 applyBook(picked,parsed);
                 showCommittedState();
                 if(restoreShelf) { restoreShelf=false; openShelf(); }
@@ -165,8 +223,253 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
         current=book; currentText=text;
         scene.setBook(text);
         reader.setBook(text.title,text.text,book==null?0:book.lastOffset,book==null?-1:book.id);
-        shelf.setBooks(books,book==null?-1:book.id);
+        if(book!=null) {
+            focusedId=book.id; // the shelf group stays as the user left it
+            if(!stats.containsKey(book.id)&&scanning.add(book.id)&&!text.text.isEmpty()) {
+                BookStore source=store; String body=text.text; Book scanned=book;
+                scanner.execute(() -> { // chapter scan of the already parsed text, never on the UI thread
+                    TextStats done=scanText(body);
+                    if(source!=null) source.saveChapterStats(scanned.id,done.chapterOffsets.length,done.chapterAt(scanned.lastOffset));
+                    runOnUiThread(() -> {
+                        scanning.remove(scanned.id);
+                        if(isFinishing()||isDestroyed()) return;
+                        stats.put(scanned.id,done);
+                        if(scanned.id==focusedId) updateInfo();
+                    });
+                });
+            }
+        }
+        refreshShelf();
         refreshReadingFraction();
+    }
+
+    // ---------------------------------------------------------------- groups and statistics
+
+    private static TextStats scanText(String text) {
+        List<ChapterIndex.Entry> entries=ChapterIndex.scan(text);
+        int[] offsets=new int[entries.size()];
+        for(int i=0;i<offsets.length;i++) offsets[i]=entries.get(i).offset;
+        return new TextStats(text.length(),offsets);
+    }
+
+    private boolean hasGroup(long id) {
+        for(ShelfGroup group:groups) if(group.id==id) return true;
+        return false;
+    }
+
+    /** Books on one group's shelf. A book whose group no longer exists falls back to the ungrouped shelf. */
+    private List<Book> booksInGroup(long groupId) {
+        List<Book> result=new ArrayList<>();
+        for(Book book:books) {
+            long owner=hasGroup(book.groupId)?book.groupId:ShelfGroup.UNGROUPED_ID;
+            if(owner==groupId) result.add(book);
+        }
+        return result;
+    }
+
+    private static boolean containsBook(List<Book> list,long id) {
+        for(Book book:list) if(book.id==id) return true;
+        return false;
+    }
+
+    /** Rebuilds the visible shelf for {@link #currentGroupId}; keeps the focused book when it is still there. */
+    private void refreshShelf() { refreshShelf(-1); }
+
+    /**
+     * Pushes every group's books to the pager. The selected group stays where it is; each group keeps its
+     * own centred book. {@code reveal} (>= 0) centres that book on whichever shelf holds it.
+     */
+    private void refreshShelf(long reveal) {
+        if(pagerView==null) return;
+        if(!hasGroup(currentGroupId)) currentGroupId=ShelfGroup.UNGROUPED_ID;
+        List<ShelfPage> pages=new ArrayList<>();
+        for(ShelfGroup group:groups) pages.add(new ShelfPage(group.id,group.name,booksInGroup(group.id)));
+        pager.setGroups(pages);
+        pager.setSelectedGroupId(currentGroupId);
+        List<Book> inGroup=booksInGroup(currentGroupId);
+        if(reveal>=0&&containsBook(inGroup,reveal)) focusedId=reveal;
+        long selected=focusedId;
+        if(!containsBook(inGroup,selected)) selected=pager.getFocusedBookId(currentGroupId);
+        if(!containsBook(inGroup,selected)) selected=current!=null&&containsBook(inGroup,current.id)?current.id
+                :inGroup.isEmpty()?-1:inGroup.get(0).id;
+        focusedId=selected;
+        // One focus request at a time: a reveal wins, otherwise keep the page on the selected book.
+        if(reveal>=0) pager.setSelectedBookId(reveal);
+        else if(selected>=0) pager.setSelectedBookId(selected);
+        rememberGroup();
+        pushChrome();
+    }
+
+    private void rememberGroup() {
+        if(savedGroupId==currentGroupId) return;
+        savedGroupId=currentGroupId;
+        getSharedPreferences(PREFS_SHELF,MODE_PRIVATE).edit().putLong(KEY_GROUP,currentGroupId).apply();
+    }
+
+    private void pushChrome() {
+        List<ShelfGroupItem> items=new ArrayList<>();
+        for(ShelfGroup group:groups) items.add(new ShelfGroupItem(group.id,group.name,booksInGroup(group.id).size()));
+        chrome.setGroups(items);
+        chrome.setSelectedGroupId(currentGroupId);
+        updateInfo();
+    }
+
+    private void updateInfo() {
+        Book book=findBook(focusedId);
+        if(book==null) { chrome.setInfo(null); return; }
+        TextStats known=stats.get(book.id);
+        int percent=-1, chapter=book.currentChapter, chapters=book.chapterCount;
+        if(known!=null) {
+            percent=book.percent(known.length);
+            chapters=known.chapterOffsets.length;
+            chapter=chapters==0?0:Math.max(1,known.chapterAt(book.lastOffset));
+        } else {
+            if(book.lastOffset==0) percent=0;
+            requestStats(book);
+        }
+        chrome.setInfo(new ShelfBookInfo(book.id,book.groupId,book.title,book.author,book.readingMillis,percent,chapter,chapters));
+    }
+
+    /** Text length and chapter headings come from the real parsed book; scanned once per book, in the background. */
+    private void requestStats(Book book) {
+        if(store==null||stats.containsKey(book.id)||!scanning.add(book.id)) return;
+        BookStore source=store;
+        scanner.execute(() -> {
+            TextStats result=null;
+            try {
+                byte[] bytes=source.read(book);
+                if(bytes!=null) result=scanText(TxtBook.parse(bytes,book.title).text);
+            } catch(Throwable unreadable) { result=null; }
+            TextStats done=result;
+            if(done!=null) source.saveChapterStats(book.id,done.chapterOffsets.length,done.chapterAt(book.lastOffset));
+            runOnUiThread(() -> {
+                scanning.remove(book.id);
+                if(isFinishing()||isDestroyed()||done==null) return;
+                stats.put(book.id,done);
+                if(book.id==focusedId) updateInfo();
+            });
+        });
+    }
+
+    /** Re-reads books and groups from SQLite after every queued write has landed, then runs {@code after} on the UI thread. */
+    private void reload(Runnable after) {
+        BookStore source=store;
+        if(source==null) return;
+        io.execute(() -> {
+            List<Book> freshBooks=source.list();
+            List<ShelfGroup> freshGroups=source.listGroups();
+            runOnUiThread(() -> {
+                if(isFinishing()||isDestroyed()) return;
+                books=freshBooks; groups=freshGroups;
+                if(after!=null) after.run();
+            });
+        });
+    }
+
+    @Override public void onFocus(long bookId) {
+        focusedId=bookId;
+        updateInfo();
+    }
+
+    @Override public void onGroupSelected(long groupId) {
+        if(!hasGroup(groupId)||groupId==currentGroupId) return;
+        // The pager has already landed (or, for accessibility actions, will glide there); every group
+        // keeps its own centred book, so nothing is rebuilt here.
+        currentGroupId=groupId;
+        pager.setSelectedGroupId(groupId);
+        List<Book> inGroup=booksInGroup(groupId);
+        long selected=pager.getFocusedBookId(groupId);
+        if(!containsBook(inGroup,selected)) selected=inGroup.isEmpty()?-1:inGroup.get(0).id;
+        focusedId=selected;
+        rememberGroup();
+        pushChrome();
+    }
+
+    @Override public void onReorderGroups(List<Long> orderedGroupIds) {
+        BookStore source=store; if(source==null) return;
+        List<Long> order=new ArrayList<>(orderedGroupIds);
+        io.execute(() -> {
+            boolean ok=source.reorderGroups(order);
+            runOnUiThread(() -> {
+                if(!ok) { toast("排序失败"); return; }
+                reload(this::refreshShelf);
+            });
+        });
+    }
+
+    @Override public void onCreateGroup(String name) {
+        BookStore source=store; if(source==null) return;
+        io.execute(() -> {
+            long id=source.createGroup(name);
+            runOnUiThread(() -> {
+                if(id<0) { toast("分组名无效或已存在"); return; }
+                reload(() -> { currentGroupId=id; focusedId=-1; refreshShelf(); });
+            });
+        });
+    }
+
+    @Override public void onRenameGroup(long groupId,String name) {
+        BookStore source=store; if(source==null) return;
+        io.execute(() -> {
+            boolean ok=source.renameGroup(groupId,name);
+            runOnUiThread(() -> {
+                if(!ok) { toast("名称无效或已存在"); return; }
+                reload(this::pushChrome);
+            });
+        });
+    }
+
+    @Override public void onDeleteGroup(long groupId) {
+        BookStore source=store; if(source==null) return;
+        io.execute(() -> {
+            boolean ok=source.deleteGroup(groupId);
+            runOnUiThread(() -> {
+                if(!ok) { toast("删除失败"); return; }
+                reload(() -> {
+                    if(currentGroupId==groupId) { currentGroupId=ShelfGroup.UNGROUPED_ID; focusedId=-1; }
+                    refreshShelf();
+                });
+            });
+        });
+    }
+
+    @Override public void onMoveBook(long groupId) {
+        BookStore source=store; long bookId=focusedId;
+        if(source==null||bookId<0) return;
+        io.execute(() -> {
+            boolean ok=source.moveToGroup(bookId,groupId);
+            runOnUiThread(() -> {
+                if(!ok) { toast("移动失败"); return; }
+                reload(() -> { focusedId=-1; refreshShelf(); toast("已移动"); });
+            });
+        });
+    }
+
+    @Override public void onSources() { openSources(); }
+
+    // ---------------------------------------------------------------- reading time
+
+    /** Counts only while the reader is on screen and the activity is resumed; flushes on every other state. */
+    private void updateSession() {
+        if(reading&&resumed&&current!=null) {
+            if(sessionBookId!=current.id) { flushSession(); sessionBookId=current.id; }
+            session.resume();
+        } else flushSession();
+    }
+
+    private void flushSession() {
+        long millis=session.pauseAndDrain();
+        long id=sessionBookId;
+        BookStore source=store;
+        if(millis>0&&id>0&&source!=null) {
+            TextStats known=stats.get(id);
+            int offset=reader==null?0:reader.getOffset();
+            io.execute(() -> {
+                source.addReadingTime(id,millis);
+                if(known!=null&&known.chapterOffsets.length>0)
+                    source.saveChapterStats(id,known.chapterOffsets.length,known.chapterAt(offset));
+            });
+        }
     }
 
     private Book findBook(long id) {
@@ -177,7 +480,7 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
     private void openBook(Book target,boolean thenRead) {
         pendingBookId=target.id;
         // Remember where the spine sat on screen so the cover can be pulled out of the shelf.
-        android.graphics.RectF flyFrom=shelfOpen&&shelf!=null?shelf.spineBounds(target.id):null;
+        android.graphics.RectF flyFrom=shelfOpen?pager.spineBounds(target.id):null;
         closeShelf();
         if(target.id==(current==null?-1:current.id)&&currentText!=null) {
             if(thenRead&&!reading) {
@@ -238,6 +541,10 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
 
     @Override protected void onActivityResult(int requestCode,int resultCode,Intent data) {
         super.onActivityResult(requestCode,resultCode,data);
+        if(requestCode==REQUEST_SOURCE_FILE) { // separate code: never mixed up with the TXT import below
+            if(resultCode==RESULT_OK&&data!=null&&data.getData()!=null) readSourceFile(data.getData());
+            return;
+        }
         if(requestCode!=REQUEST_IMPORT||resultCode!=RESULT_OK||data==null||data.getData()==null) return;
         Uri uri=data.getData();
         String name=displayName(uri);
@@ -269,10 +576,159 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
                 io.execute(()->store.touch(resultBook.id));
                 // Never yank the book out from under an active reading session or an open shelf.
                 if(!reading&&!shelfOpen&&resultText!=null) applyBook(resultBook,resultText);
-                else shelf.setBooks(books,current==null?-1:current.id);
+                else refreshShelf();
                 toast("已导入《"+resultBook.title+"》");
             });
         },"import-book").start();
+    }
+
+    // ---------------------------------------------------------------- 书源
+
+    private void showSources() {
+        if(sourceView!=null) return;
+        if(store==null) { toast("书架还在准备，请稍后再试"); return; }
+        View view=SourceUi.createView(this,palette.dark,this::closeSources,sourceListener);
+        sourceView=view;
+        // Added beside (not inside) the padded root: the Compose screen applies the system insets itself.
+        addContentView(view,new FrameLayout.LayoutParams(-1,-1));
+        root.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    }
+
+    private void closeSources() {
+        View view=sourceView;
+        if(view==null) return;
+        sourceView=null;
+        SourceUi.close(view);
+        if(view.getParent() instanceof ViewGroup) ((ViewGroup)view.getParent()).removeView(view);
+        if(root!=null) root.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+    }
+
+    /** Re-reads the shelf rows after a web book was added or extended; never switches the open book. */
+    private void refreshBooksAfterSource(long changedBookId) {
+        BookStore source=store;
+        if(source==null) return;
+        List<Book> fresh=source.list();
+        runOnUiThread(() -> {
+            if(isFinishing()||isDestroyed()) return;
+            if(!fresh.isEmpty()) books=fresh;
+            if(changedBookId>0) {
+                stats.remove(changedBookId);
+                Book open=current;
+                if(open!=null&&open.id==changedBookId) {
+                    if(!reading&&!shelfOpen) reloadQuietly(changedBookId);
+                    else currentText=null; // reading keeps its text; the next open re-reads the longer book
+                }
+            }
+            refreshShelf();
+        });
+    }
+
+    /** Home is showing the extended book: parse the new text off the main thread, then swap it in. */
+    private void reloadQuietly(long bookId) {
+        BookStore source=store;
+        if(source==null) return;
+        new Thread(() -> {
+            Book fresh=null; TxtBook parsed=null;
+            try {
+                for(Book b:source.list()) if(b.id==bookId) fresh=b;
+                if(fresh!=null) { byte[] bytes=source.read(fresh); if(bytes!=null) parsed=TxtBook.parse(bytes,fresh.title); }
+            } catch(Throwable unreadable) { parsed=null; }
+            Book latest=fresh; TxtBook text=parsed;
+            runOnUiThread(() -> {
+                if(isFinishing()||isDestroyed()) return;
+                if(latest==null||text==null) { currentText=null; return; }
+                if(current!=null&&current.id==bookId&&!reading&&!shelfOpen) applyBook(latest,text);
+                else if(current!=null&&current.id==bookId) currentText=null;
+            });
+        },"source-reload").start();
+    }
+
+    private static String oneLine(String value) {
+        return value==null?"":value.replaceAll("[\\r\\n]+"," ").trim();
+    }
+
+    /** Callbacks from the 书源 screen. onBookReady / onBookUpdate / hasBook run on a background thread. */
+    private final SourceImportListener sourceListener=new SourceImportListener() {
+        @Override public long onBookReady(NetBookImport book) {
+            BookStore source=store;
+            if(source==null) return -1;
+            try {
+                java.util.Set<Long> before=new java.util.HashSet<>();
+                for(Book existing:source.list()) before.add(existing.id);
+                String title=oneLine(book.title), author=oneLine(book.author);
+                if(title.isEmpty()) title="未命名";
+                // 书名/作者 header lines are read by TxtBook and removed from the reading text.
+                String body="书名："+title+"\n"+(author.isEmpty()?"":"作者："+author+"\n")+"\n"+book.text;
+                String safeName=title.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]","_");
+                if(safeName.length()>60) safeName=safeName.substring(0,60);
+                Book added=source.add(safeName+".txt",body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                if(added==null) return -1;
+                // add() hands back the existing row for identical content: never link that to a source unasked.
+                if(before.contains(added.id)) return SourceUi.DUPLICATE;
+                refreshBooksAfterSource(-1);
+                return added.id;
+            } catch(Throwable failed) {
+                return -1;
+            }
+        }
+        @Override public boolean onBookUpdate(NetBookUpdate update) {
+            BookStore source=store;
+            if(source==null) return false;
+            try {
+                if(!source.appendNetworkText(update.bookId,update.text)) return false;
+                refreshBooksAfterSource(update.bookId);
+                return true;
+            } catch(Throwable failed) {
+                return false;
+            }
+        }
+        @Override public boolean hasBook(long bookId) {
+            BookStore source=store;
+            return source!=null&&source.contains(bookId);
+        }
+        @Override public boolean supportsFilePicker() { return true; }
+        @Override public void onPickSourceFile() { pickSourceFile(); }
+    };
+
+    private void pickSourceFile() {
+        Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"application/json","text/plain","*/*"});
+        try { startActivityForResult(intent,REQUEST_SOURCE_FILE); }
+        catch(Exception unavailable) { toast("没有可用的文件选择器"); }
+    }
+
+    private void readSourceFile(Uri uri) {
+        new Thread(() -> {
+            String text=null; String failure=null;
+            try(InputStream input=getContentResolver().openInputStream(uri)) {
+                if(input==null) failure="这个文件读不出来";
+                else {
+                    ByteArrayOutputStream out=new ByteArrayOutputStream();
+                    byte[] buffer=new byte[8192]; int count;
+                    while((count=input.read(buffer))!=-1) {
+                        out.write(buffer,0,count);
+                        if(out.size()>MAX_SOURCE_FILE_BYTES) break;
+                    }
+                    if(out.size()>MAX_SOURCE_FILE_BYTES) failure="书源文件太大，最多支持 256KB";
+                    else {
+                        text=new String(out.toByteArray(),java.nio.charset.StandardCharsets.UTF_8);
+                        if(!text.isEmpty()&&text.charAt(0)==(char)0xFEFF) text=text.substring(1);
+                    }
+                }
+            } catch(Throwable trouble) {
+                failure="这个文件读不出来";
+            }
+            String result=text, message=failure;
+            runOnUiThread(() -> {
+                if(isFinishing()||isDestroyed()) return;
+                View view=sourceView;
+                if(view==null) return; // the screen was closed while the file was read
+                if(result==null) toast(message==null?"这个文件读不出来":message);
+                else SourceUi.importJson(view,result);
+            });
+        },"source-file").start();
     }
 
     /** Size in bytes from the provider, or -1 when unknown. */
@@ -324,8 +780,9 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
 
     private LinearLayout createNavigation() {
         LinearLayout nav=new LinearLayout(this);nav.setOrientation(LinearLayout.VERTICAL);nav.setGravity(Gravity.CENTER);
-        GradientDrawable glass=new GradientDrawable(GradientDrawable.Orientation.TL_BR,new int[]{palette.glass,palette.dark?0xa52c322e:0x8cfaf9f2});
-        glass.setCornerRadius(dp(30));glass.setStroke(dp(1),palette.rim);nav.setBackground(glass);nav.setElevation(dp(7));
+        GradientDrawable plate=new GradientDrawable();
+        plate.setColor(palette.paper);plate.setCornerRadius(dp(26));
+        plate.setStroke(dp(1),palette.dark?0x33e7e5de:0x29303731);nav.setBackground(plate);nav.setElevation(0);
         nav.addView(iconButton(false,"导入书籍"),new LinearLayout.LayoutParams(dp(52),dp(56)));
         View divider=new View(this);divider.setBackgroundColor(palette.dark?0x185a685d:0x187d8478);
         nav.addView(divider,new LinearLayout.LayoutParams(dp(16),dp(1)));
@@ -338,7 +795,7 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
         button.setBackgroundResource(value.resourceId);button.setPadding(dp(14),dp(14),dp(14),dp(14));
         button.setOnClickListener(v->{
             v.animate().cancel();v.setScaleX(.94f);v.setScaleY(.94f);v.animate().scaleX(1).scaleY(1).setDuration(160).start();
-            if(more) toast("更多功能将在后续开放"); else importBook();
+            if(more) openSources(); else importBook();
         });return button;
     }
     private void placeNavigation() {
@@ -351,11 +808,16 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
     private void openShelf() {
         if(shelfOpen||reading) return;
         shelfOpen=true;
-        shelf.setVisibility(View.VISIBLE);
-        shelf.setEnabled(true);
-        shelf.setAlpha(0f);shelf.setTranslationY(dp(200));
-        shelf.onShown();
-        shelf.animate().alpha(1f).translationY(0).setDuration(300)
+        // Reopen on the group the user left. The open book is centred on its own shelf, wherever that is;
+        // positions, times and groups come fresh from storage.
+        focusedId=-1;
+        refreshShelf(current==null?-1:current.id);
+        reload(() -> { if(shelfOpen) refreshShelf(); });
+        shelfLayer.setVisibility(View.VISIBLE);
+        pager.setInteractive(true);
+        shelfLayer.setAlpha(0f);shelfLayer.setTranslationY(dp(200));
+        pager.onShown();
+        shelfLayer.animate().alpha(1f).translationY(0).setDuration(300)
                 .setInterpolator(new android.view.animation.OvershootInterpolator(.55f)).start();
         scene.animate().alpha(0f).translationY(-dp(60)).scaleX(.985f).scaleY(.985f)
                 .setDuration(240).setInterpolator(ease).start();
@@ -363,23 +825,24 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
         navigation.animate().alpha(0f).setDuration(160)
                 .withEndAction(()->navigation.setVisibility(View.INVISIBLE)).start();
         scene.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-        shelf.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        pagerView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
     }
 
     private void closeShelf() {
         if(!shelfOpen) return;
         shelfOpen=false;
-        shelf.setEnabled(false); // no taps while the shelf is sliding away
-        shelf.animate().alpha(0f).translationY(dp(160)).setDuration(190)
+        pager.setInteractive(false); // no taps while the shelf is sliding away
+        chrome.setManaging(false);
+        shelfLayer.animate().alpha(0f).translationY(dp(160)).setDuration(190)
                 .setInterpolator(new android.view.animation.AccelerateInterpolator())
-                .withEndAction(()->shelf.setVisibility(View.GONE)).start();
+                .withEndAction(()->shelfLayer.setVisibility(View.GONE)).start();
         scene.animate().alpha(1f).translationY(0).scaleX(1f).scaleY(1f)
                 .setDuration(240).setInterpolator(ease).start();
         navigation.animate().cancel();
         navigation.setVisibility(View.VISIBLE);
         navigation.animate().alpha(1f).setDuration(220).start();
         scene.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
-        shelf.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        pagerView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
     }
 
     @Override public void onOpen(long bookId) {
@@ -437,8 +900,8 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
             reader.setVisibility(View.INVISIBLE);reader.setEnabled(false);
             reader.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
             scene.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-            shelf.setVisibility(View.VISIBLE);shelf.setAlpha(1);shelf.setTranslationY(0);
-            shelf.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+            shelfLayer.setVisibility(View.VISIBLE);shelfLayer.setAlpha(1);shelfLayer.setTranslationY(0);
+            pagerView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
             applySystemUi();
             return;
         }
@@ -447,8 +910,9 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
         reader.setVisibility(reading?View.VISIBLE:View.INVISIBLE);reader.setAlpha(1);reader.setTranslationX(0);reader.setEnabled(reading);
         reader.setImportantForAccessibility(reading?View.IMPORTANT_FOR_ACCESSIBILITY_AUTO:View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         scene.setImportantForAccessibility(reading?View.IMPORTANT_FOR_ACCESSIBILITY_NO:View.IMPORTANT_FOR_ACCESSIBILITY_YES);
-        shelf.setVisibility(View.GONE);
+        shelfLayer.setVisibility(View.GONE);
         applySystemUi();
+        updateSession();
     }
     private void stopAnimation(){if(animation!=null){ValueAnimator old=animation;animation=null;old.cancel();}}
 
@@ -486,7 +950,13 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
     // ---------------------------------------------------------------- lifecycle
 
     private void goBack(){
-        if(reader!=null&&reader.handleControlsBack()) {
+        if(sourceView!=null) { // the 书源 screen sits on top: pop its sub page, else close it
+            if(!SourceUi.handleBack(sourceView)) closeSources();
+            return;
+        }
+        if(shelfOpen&&chrome.getManaging()) {
+            chrome.setManaging(false);
+        } else if(reader!=null&&reader.handleControlsBack()) {
             return;
         } else if(scene!=null&&scene.isFlying()) {
             scene.cancelFly();
@@ -497,9 +967,14 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
             closeShelf();
         } else finish();
     }
-    @Override public void onBackPressed(){goBack();}
+    @Override protected void onResume(){
+        super.onResume();
+        resumed=true;
+        updateSession();
+    }
     @Override protected void onPause(){
         super.onPause();
+        resumed=false; // showCommittedState() below flushes the session, so background time is never counted
         stopAnimation();scene.cancelGesture();
         if(reading&&store!=null&&current!=null) {
             Book book=current; int offset=reader.getOffset();
@@ -519,8 +994,9 @@ public final class MainActivity extends Activity implements HomeSceneView.Listen
         super.onSaveInstanceState(state);
     }
     @Override protected void onDestroy(){
+        closeSources();
+        flushSession();
         stopAnimation();
-        if(Build.VERSION.SDK_INT>=33&&backCallback!=null)getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
         super.onDestroy();
     }
     private int dp(float v){return Math.round(v*getResources().getDisplayMetrics().density);}

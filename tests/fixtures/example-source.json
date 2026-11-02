@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "id": "example-org-demo",
+  "name": "示例站点（example.org 演示规则）",
+  "baseUrl": "https://example.org",
+  "enabled": true,
+  "search": {
+    "url": "https://example.org/search?q={query}&page=1",
+    "list": "div.result-list > div.result-item",
+    "title": "h3.result-title > a",
+    "author": "p.result-author",
+    "detailUrl": "h3.result-title > a@href",
+    "cover": "img.result-cover@src"
+  },
+  "detail": {
+    "tocUrl": "div.book-meta > a.toc-link@href"
+  },
+  "toc": {
+    "list": "ul.chapter-list > li > a",
+    "title": "",
+    "url": ""
+  },
+  "content": {
+    "text": "div#chapter-content"
+  }
+}

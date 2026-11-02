@@ -586,23 +586,9 @@ final class ReaderView extends View implements PaginationTask.Callback {
 
     private void addSlider(LinearLayout panel, String label, int minimum, int maximum, int value,
                            String unit, SliderChange change) {
-        TextView caption = label("", 14, false);
-        caption.setText(getResources().getString(R.string.reader_slider_value, label, value, unit));
-        caption.setTextSize(15);
-        panel.addView(caption);
-        SeekBar slider = new GlassSlider(controlsContext, new Palette(colors.dark));
-        slider.setMax(maximum - minimum);
-        slider.setProgress(value - minimum);
-        slider.setContentDescription(label);
-        panel.addView(slider, new LinearLayout.LayoutParams(-1, Math.round(52 * density)));
-        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
-                caption.setText(getResources().getString(R.string.reader_slider_value, label, minimum + progress, unit));
-                change.apply(minimum + progress);
-            }
-            @Override public void onStartTrackingTouch(SeekBar bar) { }
-            @Override public void onStopTrackingTouch(SeekBar bar) { change.apply(minimum + bar.getProgress()); }
-        });
+        // Miuix slider hosted in Compose; the caption with the live value is drawn by the same composable.
+        panel.addView(ReaderMenuFactory.slider(controlsContext, new Palette(colors.dark), label, minimum, maximum,
+                value, unit, change::apply), new LinearLayout.LayoutParams(-1, -2));
     }
 
     private void showLayoutSettings() {

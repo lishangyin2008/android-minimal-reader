@@ -28,6 +28,20 @@ public final class ShelfGridModelTest {
                             "label is not a cover hit");
                 }
                 check(model.hit(-1, model.top, 0, 29) == -1, "left gutter");
+
+                // Host chrome: 120dp header + group strip above, info panel below.
+                float topInset = 120f * density, bottomInset = 178f * density, height = size[1] * density;
+                model.configure(29, size[0] * density, height, density, topInset, bottomInset);
+                check(model.top >= topInset, "first row clears the header");
+                check(model.y(0, 0) >= topInset, "first row not covered at scroll 0");
+                float lastBottom = model.y(28, model.maxScroll) + model.rowHeight;
+                check(lastBottom <= height - bottomInset + 0.5f || model.maxScroll == 0,
+                        "last row scrolls fully above the info panel");
+                check(model.clamp(Float.MAX_VALUE) == model.maxScroll, "inset bottom clamp");
+                check(model.maxScroll >= 0, "inset max scroll");
+                model.configure(29, size[0] * density, height, density);
+                check(model.top == 94f * density, "default top keeps the 94dp margin");
+                check(model.bottom == height, "default bottom is the viewport");
                 model.configure(0, size[0] * density, size[1] * density, density);
                 check(model.maxScroll == 0, "empty shelf no scroll");
                 check(model.hit(model.left + 1, model.top + 1, 0, 0) == -1, "empty shelf no hit");

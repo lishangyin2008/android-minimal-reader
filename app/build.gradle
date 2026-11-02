@@ -1,17 +1,42 @@
-plugins { id 'com.android.application' }
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'org.jetbrains.kotlin.plugin.compose'
+}
 
-dependencies { implementation project(':blurview') }
+kotlin {
+    compilerOptions { jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17 }
+}
+
+dependencies {
+    implementation project(':blurview')
+    // Compose UI: RikkaUI (foundation-only design system) + Miuix (sliders, switches, text, theme).
+    implementation 'dev.rikkaui:foundation:0.3.0'
+    implementation 'dev.rikkaui:components:0.3.0'
+    implementation 'top.yukonga.miuix.kmp:miuix-ui:0.9.4'
+    // ComposeView needs a ViewTree lifecycle/saved-state owner, which ComponentActivity provides.
+    implementation 'androidx.activity:activity:1.10.1'
+    implementation 'androidx.compose.foundation:foundation:1.12.0'
+    implementation 'androidx.compose.ui:ui:1.12.0'
+    implementation 'androidx.lifecycle:lifecycle-runtime:2.9.4'
+    implementation 'androidx.savedstate:savedstate:1.4.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0'
+    // Book source engine (Java).
+    implementation 'org.jsoup:jsoup:1.21.2'
+}
 
 android {
     namespace 'com.quietreader.app'
-    compileSdk 35
-    buildToolsVersion '35.0.0'
+    buildFeatures { compose true }
+    // Miuix 0.9.4 / Compose 1.12 publish minCompileSdk 37 and minAgp 9.1.
+    compileSdk 37
+    buildToolsVersion '36.0.0'
     defaultConfig {
         applicationId 'com.quietreader.app'
         minSdk 33
         targetSdk 35
-        versionCode 14
-        versionName '0.9.0'
+        versionCode 15
+        versionName '1.0.0-beta01'
     }
     buildTypes {
         release {
