@@ -54,7 +54,7 @@ final class ReaderMenu extends FrameLayout {
         this.palette = palette;
         density = context.getResources().getDisplayMetrics().density;
         // A flat scrim separates the reading page from the card; no blur, no refraction.
-        setBackgroundColor(palette.dark ? 0x99070d0b : 0x66313b35);
+        setBackgroundColor(palette.scrim);
         setClickable(true);
         setContentDescription("关闭阅读菜单");
         setOnClickListener(v -> host.onDismissRequested());
@@ -95,7 +95,7 @@ final class ReaderMenu extends FrameLayout {
         GradientDrawable surface = new GradientDrawable();
         surface.setColor(palette.paper);
         surface.setCornerRadius(dp(20));
-        surface.setStroke(dp(1), palette.dark ? 0x33e7e5de : 0x29303731);
+        surface.setStroke(dp(1), palette.hairline);
         card.setBackground(surface);
         card.setElevation(0f);
     }
@@ -167,7 +167,7 @@ final class ReaderMenu extends FrameLayout {
     void refreshMaterial(Palette next) {
         palette = next;
         state.setPalette(next);
-        setBackgroundColor(next.dark ? 0x99070d0b : 0x66313b35);
+        setBackgroundColor(next.scrim);
         applyCardSurface();
     }
 

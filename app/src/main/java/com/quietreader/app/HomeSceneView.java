@@ -54,7 +54,7 @@ final class HomeSceneView extends View {
     @Override protected void onSizeChanged(int w,int h,int oldw,int oldh) {
         layoutBook(w,h);
         recreateArtwork();
-        atmosphere=new RadialGradient(w*.34f,h*.26f,w,colors.dark?0xff30362e:0xfffffcf4,colors.background,Shader.TileMode.CLAMP);
+        atmosphere=new RadialGradient(w*.34f,h*.26f,w,colors.dark?0xff1a2940:0xffeef4ff,colors.background,Shader.TileMode.CLAMP);
         coverShading=new LinearGradient(0,0,artwork.getWidth()*.13f,0,new int[]{0x504a4439,0x05ffffff,0x28918b7a,0x00ffffff},new float[]{0,.32f,.55f,1},Shader.TileMode.CLAMP);
     }
 
@@ -112,7 +112,7 @@ final class HomeSceneView extends View {
                 lerp(book.bottom,getHeight()-dp(18),settle));
         // One cover shadow; no extruded spine or content-dependent thickness.
         float pageShadow=1;
-        int shadowBase=colors.dark?0x78000000:0x38665137;
+        int shadowBase=colors.dark?0x78000000:0x38374760;
         paint.setColor(colors.paper);
         if(pageShadow>0) paint.setShadowLayer(dp(18),dp(3),dp(17),
                 (Math.round((shadowBase>>>24)*pageShadow)<<24)|(shadowBase&0xffffff));
@@ -179,7 +179,7 @@ final class HomeSceneView extends View {
         float radius=Math.min(temp.width(),temp.height())*.06f;
         path.reset(); path.addRoundRect(temp,radius,radius,Path.Direction.CW);
         paint.setColor(0x00000000);
-        paint.setShadowLayer(dp(24),dp(2),dp(14),colors.dark?0x88000000:0x40665137);
+        paint.setShadowLayer(dp(24),dp(2),dp(14),colors.dark?0x88000000:0x40374760);
         c.drawPath(path,paint); paint.clearShadowLayer();
         // The artwork stretches from a narrow spine into the full cover: the book sliding out of the shelf.
         c.save(); c.clipPath(path);
@@ -242,7 +242,7 @@ final class HomeSceneView extends View {
         // Quiet reading progress: a hairline track with a filled portion, no bar chrome.
         float barY=y+dp(wide?62:(compact?42:49)), barW=Math.min(width,Math.max(dp(40),wide?dp(300):width));
         float fraction=readingFraction;
-        paint.setColor(colors.dark?0xff353e37:0xffdeddd3);
+        paint.setColor(colors.field);
         temp.set(left,barY,left+barW,barY+dp(2)); c.drawRoundRect(temp,dp(1),dp(1),paint);
         paint.setColor(colors.ink);
         temp.set(left,barY,left+Math.max(dp(2),barW*fraction),barY+dp(2)); c.drawRoundRect(temp,dp(1),dp(1),paint);
@@ -274,7 +274,7 @@ final class HomeSceneView extends View {
         paint.setShader(atmosphere);
         c.drawRect(0,0,getWidth(),getHeight(),paint); paint.setShader(null);
         // Faint out-of-focus leaf silhouettes: cached-free lightweight geometry.
-        paint.setColor(colors.dark?0x063b5340:0x06666f51);
+        paint.setColor((colors.accent & 0x00ffffff) | 0x06000000);
         for(int i=0;i<9;i++) {
             c.save(); c.translate(dp(-14+i*11),dp(15+i*19)); c.rotate(-36+i*9);
             temp.set(-dp(8),-dp(23),dp(8),dp(23)); c.drawOval(temp,paint); c.restore();

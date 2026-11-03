@@ -75,6 +75,9 @@ final class ShelfView extends View {
     /** Space the host keeps for its own chrome: books are centred between these two edges. */
     private int insetTop, insetBottom;
     private String groupTitle = "";
+    /** The orbit host owns stationary chrome; cabins draw only books and empty-state text. */
+    private boolean cabinPresentation;
+    void setCabinPresentation(boolean value) { cabinPresentation = value; invalidate(); }
     private final Paint titlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     /**
      * Several shelves can be alive at once (one per group); the 立体/平面 choice lives in
@@ -266,8 +269,8 @@ final class ShelfView extends View {
     @Override protected void onDraw(Canvas c) {
         int w = getWidth(), h = getHeight();
         if (w <= 0 || h <= 0) return;
-        drawGroupTitle(c);
-        if (books.isEmpty()) { drawEmpty(c, w, h); drawHeader(c); return; }
+        if (!cabinPresentation) drawGroupTitle(c);
+        if (books.isEmpty()) { drawEmpty(c, w, h); if (!cabinPresentation) drawHeader(c); return; }
         if (modeProgress < 1f) {
             int layer = c.saveLayerAlpha(0, 0, w, h, Math.round(255 * (1f - modeProgress)));
             c.translate(0, -dp(12) * modeProgress);
@@ -280,7 +283,7 @@ final class ShelfView extends View {
             drawGrid(c);
             c.restoreToCount(layer);
         }
-        drawHeader(c);
+        if (!cabinPresentation) drawHeader(c);
     }
 
     private void drawArchive(Canvas c) {
@@ -325,7 +328,7 @@ final class ShelfView extends View {
             if (y > gridBottom() || y + grid.rowHeight < headerBottom()) continue;
             Book book = books.get(i);
             scratch.set(grid.x(i), y, grid.x(i) + grid.coverWidth, y + grid.coverHeight);
-            surfacePaint.setColor(colors.dark ? 0x35000000 : 0x16665137);
+            surfacePaint.setColor(colors.dark ? 0x35000000 : 0x16374760);
             c.drawRoundRect(scratch.left + dp(3), scratch.top + dp(5), scratch.right + dp(3),
                     scratch.bottom + dp(5), dp(3), dp(3), surfacePaint);
             surfacePaint.setAlpha(255);
@@ -356,7 +359,7 @@ final class ShelfView extends View {
         surfacePaint.setColor(colors.paper);
         c.drawRoundRect(left, dp(20), right, dp(64), dp(22), dp(22), surfacePaint);
         float selected = left + dp(3) + modeProgress * dp(72);
-        surfacePaint.setColor(colors.dark ? 0xff435047 : 0xffe1e6da);
+        surfacePaint.setColor(colors.selected);
         c.drawRoundRect(selected, dp(23), selected + dp(66), dp(61), dp(19), dp(19), surfacePaint);
         labelPaint.setTypeface(sans);
         labelPaint.setTextAlign(Paint.Align.CENTER);
@@ -498,13 +501,30 @@ final class ShelfView extends View {
 
     // ------------------------------------------------------------------ gestures
 
+    @Override public void setEnabled(boolean enabled) {
+        if (!enabled && isEnabled() && scroller != null && gesture != null) {
+            // A dial gesture can interrupt an ongoing book drag or fling. Freeze at its nearest
+            // book before swallowing ACTION_UP, so no half-open drag survives the orbit.
+            tracking = false;
+            headerTracking = false;
+            closePull = 0f;
+            gesture.cancel();
+            gridScroller.forceFinished(true);
+            if (velocity != null) { velocity.recycle(); velocity = null; }
+            stopFrames();
+            scroller.setFocus(scroller.focus());
+            invalidate();
+        }
+        super.setEnabled(enabled);
+    }
+
     @android.annotation.SuppressLint("ClickableViewAccessibility") // Taps are mirrored by performClick and accessibility actions.
     @Override public boolean onTouchEvent(MotionEvent event) {
         if (!isEnabled()) return true;
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             float left = getWidth() - dp(166);
-            headerTracking = event.getY() >= dp(20) && event.getY() <= dp(64)
+            headerTracking = !cabinPresentation && event.getY() >= dp(20) && event.getY() <= dp(64)
                     && event.getX() >= left && event.getX() <= getWidth() - dp(22);
             if (headerTracking) {
                 downX = event.getX(); downY = event.getY();

@@ -142,6 +142,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity
         readerBackdrop.addView(reader,new FrameLayout.LayoutParams(-1,-1));
         stage.addView(readerBackdrop,new FrameLayout.LayoutParams(-1,-1));
         scene=new HomeSceneView(this,palette,this); stage.addView(scene,new FrameLayout.LayoutParams(-1,-1));
+        pager.setChrome(chrome);
         pager.setInteractive(false);
         pagerView=ShelfPagerFactory.create(this,palette,pager,this,this);
         // The shelf pager (one Canvas shelf per group), then the Compose header row / info panel / group manager on top.
@@ -782,9 +783,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity
         LinearLayout nav=new LinearLayout(this);nav.setOrientation(LinearLayout.VERTICAL);nav.setGravity(Gravity.CENTER);
         GradientDrawable plate=new GradientDrawable();
         plate.setColor(palette.paper);plate.setCornerRadius(dp(26));
-        plate.setStroke(dp(1),palette.dark?0x33e7e5de:0x29303731);nav.setBackground(plate);nav.setElevation(0);
+        plate.setStroke(dp(1),palette.hairline);nav.setBackground(plate);nav.setElevation(0);
         nav.addView(iconButton(false,"导入书籍"),new LinearLayout.LayoutParams(dp(52),dp(56)));
-        View divider=new View(this);divider.setBackgroundColor(palette.dark?0x185a685d:0x187d8478);
+        View divider=new View(this);divider.setBackgroundColor(palette.hairline);
         nav.addView(divider,new LinearLayout.LayoutParams(dp(16),dp(1)));
         nav.addView(iconButton(true,"更多操作（后续开放）"),new LinearLayout.LayoutParams(dp(52),dp(56)));
         return nav;

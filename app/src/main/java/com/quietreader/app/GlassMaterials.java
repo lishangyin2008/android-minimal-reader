@@ -125,16 +125,15 @@ final class GlassMaterials {
             this.button = button;
             density = getResources().getDisplayMetrics().density;
             setWillNotDraw(false);
-            int milk = palette.dark ? (button ? 0xff39423e : 0xff28322e)
-                    : (button ? 0xfff2f4ef : 0xfff7f8f3);
+            int milk = button ? palette.field : palette.paper;
             GradientDrawable base = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
                     new int[]{milk, milk});
             base.setCornerRadius((button ? 20 : 32) * density);
             setBackground(base); // Opaque even before the first captured frame.
             setClipToOutline(true);
             setElevation((button ? 2 : 14) * density);
-            setOutlineAmbientShadowColor(palette.dark ? 0x90000000 : 0x60434f4a);
-            setOutlineSpotShadowColor(palette.dark ? 0xb0000000 : 0x70434f4a);
+            setOutlineAmbientShadowColor(palette.dark ? 0x90000000 : 0x60374760);
+            setOutlineSpotShadowColor(palette.dark ? 0xb0000000 : 0x70374760);
             shader.setFloatUniform("density", density);
 
             shader.setFloatUniform("milk", Color.red(milk)/255f, Color.green(milk)/255f, Color.blue(milk)/255f);

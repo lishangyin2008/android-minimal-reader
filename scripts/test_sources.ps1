@@ -8,11 +8,13 @@ try{
     New-Item -ItemType Directory -Force -Path '.tools/source-tests' | Out-Null
     $app='app/src/main/java/com/quietreader/app'
     & (Join-Path $javaRoot 'bin/javac.exe') -encoding UTF-8 -cp $cp -d '.tools/source-tests' `
-        "$app/BookSource.java" "$app/SourceClient.java" "$app/SourceRepository.java" `
-        "$app/SourceRuleException.java" "$app/SourceLibrary.java" "$app/TxtBook.java" 'tests/SourceRulesTest.java' 'tests/SourceLibraryTest.java'
+        "$app/BookSource.java" "$app/LegadoSourceMapper.java" "$app/SourceClient.java" "$app/SourceRepository.java" `
+        "$app/SourceRuleException.java" "$app/SourceLibrary.java" "$app/TxtBook.java" 'tests/SourceRulesTest.java' 'tests/SourceLibraryTest.java' 'tests/LegadoCompatTest.java'
     if($LASTEXITCODE -ne 0){throw 'Source test compilation failed'}
     & (Join-Path $javaRoot 'bin/java.exe') '-Dfile.encoding=UTF-8' -cp ".tools/source-tests;$cp" com.quietreader.app.SourceRulesTest
     if($LASTEXITCODE -ne 0){throw 'Source tests failed'}
     & (Join-Path $javaRoot 'bin/java.exe') '-Dfile.encoding=UTF-8' -cp ".tools/source-tests;$cp" com.quietreader.app.SourceLibraryTest
     if($LASTEXITCODE -ne 0){throw 'Source library tests failed'}
+    & (Join-Path $javaRoot 'bin/java.exe') '-Dfile.encoding=UTF-8' -cp ".tools/source-tests;$cp" com.quietreader.app.LegadoCompatTest
+    if($LASTEXITCODE -ne 0){throw 'Legado compatibility tests failed'}
 }finally{Pop-Location}

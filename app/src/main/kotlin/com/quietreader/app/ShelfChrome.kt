@@ -91,6 +91,8 @@ class ShelfChromeState {
     private var selectedState = mutableLongStateOf(0L)
     private var infoState = mutableStateOf<ShelfBookInfo?>(null)
     private var managingState = mutableStateOf(false)
+    var moving: Boolean by mutableStateOf(false)
+    var candidateGroupId: Long by mutableLongStateOf(0L)
 
     var groups: List<ShelfGroupItem>
         get() = groupsState.value
@@ -139,12 +141,14 @@ internal object ShelfChromeFactory {
 @Composable
 private fun ShelfChrome(colors: QuietColors, state: ShelfChromeState, listener: ShelfChromeListener) {
     val groups = state.groups
-    val selectedIndex = groups.indexOfFirst { it.id == state.selectedGroupId }.coerceAtLeast(0)
+    val shownId = if (state.moving) state.candidateGroupId else state.selectedGroupId
+    val selectedIndex = groups.indexOfFirst { it.id == shownId }.takeIf { it >= 0 }
+        ?: groups.indexOfFirst { it.id == state.selectedGroupId }.coerceAtLeast(0)
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val compact = ShelfLayout.isCompact(maxHeight)
         GroupStrip(colors, state, groups, selectedIndex, listener)
         val info = state.info
-        if (info != null) {
+        if (info != null && !state.moving) {
             InfoPanel(
                 colors, info, compact,
                 Modifier.align(Alignment.BottomStart)
@@ -174,7 +178,8 @@ private fun GroupStrip(
             .padding(top = ShelfLayout.HeaderHeight)
             .fillMaxWidth()
             .height(ShelfLayout.StripHeight)
-            .padding(start = 22.dp, end = 44.dp),
+            .background(colors.background)
+            .padding(start = 22.dp, end = 22.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -186,12 +191,12 @@ private fun GroupStrip(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f).semantics {
-                contentDescription = "当前分组 $name，在此左右滑动切换分组"
+                contentDescription = "当前分组 $name，在此沿弧滑动切换分组"
                 customActions = buildList {
-                    groups.getOrNull(selectedIndex - 1)?.let { previous ->
+                    groups.getOrNull(ShelfOrbit.wrap(selectedIndex - 1, groups.size))?.takeIf { groups.size > 1 }?.let { previous ->
                         add(CustomAccessibilityAction("上一组") { listener.onGroupSelected(previous.id); true })
                     }
-                    groups.getOrNull(selectedIndex + 1)?.let { next ->
+                    groups.getOrNull(ShelfOrbit.wrap(selectedIndex + 1, groups.size))?.takeIf { groups.size > 1 }?.let { next ->
                         add(CustomAccessibilityAction("下一组") { listener.onGroupSelected(next.id); true })
                     }
                 }

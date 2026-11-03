@@ -3,74 +3,59 @@ package com.quietreader.app
 import android.content.Context
 import android.graphics.RectF
 import android.view.View
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
-import androidx.compose.foundation.gestures.horizontalDrag
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.PagerState
-import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import kotlin.math.roundToInt
+import top.yukonga.miuix.kmp.basic.Text
+import kotlin.math.*
 
-/*
- * Multi-shelf pager. One complete ShelfView per group sits side by side in a HorizontalPager.
- *
- * Who owns which gesture (the pager itself has userScrollEnabled = false, so this is explicit):
- *  - Book area: the page's own ShelfView. Horizontal drags pick a book, vertical pulls close.
- *  - Header strip (left of the 立体/平面 switch, and the group-name row below it): drags move the pager.
- *  - A page without books: the whole page below the header moves the pager, there is nothing to pick.
- *  - Right-hand rail: tap or drag one notch per group, the pager follows and snaps.
- *
- * The host is told about a group change exactly once per user move, after the pager has landed
- * (ShelfChromeListener.onGroupSelected). Selection that comes from the host never calls back.
- *
- * Everything with a Palette or Book in its signature is internal: those Java classes are
- * package-private, and Kotlin forbids a public API from exposing them. Internal declarations
- * compile to public JVM classes with unmangled member names, so MainActivity.java uses them as is.
+/* Continuous cyclic Ferris-wheel groups. Cabins retain their book projection and remain upright.
+ * Motion state is shared with chrome; book gestures are enabled only after the selected cabin lands.
  */
 
 /** One shelf: group id (0 = ungrouped), display name and the books on it. */
@@ -109,6 +94,15 @@ internal class ShelfPagerState {
     /** Each page keeps its own centred book, also while the page is not composed. */
     private val focusByGroup = HashMap<Long, Long>()
     private var pendingFocus = -1L
+    var chrome: ShelfChromeState? by mutableStateOf(null)
+    private var motionState by mutableStateOf(false)
+    val moving: Boolean get() = motionState
+    internal fun updateMotion(moving: Boolean, candidateId: Long) {
+        motionState = moving
+        chrome?.moving = moving
+        chrome?.candidateGroupId = candidateId
+    }
+
 
     var groups: List<ShelfPage>
         get() = groupsState.value
@@ -193,7 +187,7 @@ private class PageListener(
     private val state: ShelfPagerState,
     private val delegate: ShelfView.Listener,
 ) : ShelfView.Listener {
-    private fun live() = state.interactive && groupId == state.selectedGroupId
+    private fun live() = state.interactive && !state.moving && groupId == state.selectedGroupId
     override fun onOpen(bookId: Long) { if (live()) delegate.onOpen(bookId) }
     override fun onClose() { if (live()) delegate.onClose() }
     override fun onFocus(bookId: Long) {
@@ -209,290 +203,319 @@ private class PageBinding {
     var request: Any? = null
 }
 
-/** Touch bookkeeping shared by the drag zones and the rail. */
-private class PagerControl {
-    var job: Job? = null
-    var dragging = false
+/** A continuous lane drives the cabins and dial; spacing opens only after the selected cabin lands. */
+private class WheelControl(initial: Float) {
+    var position by mutableFloatStateOf(initial)
+    var held by mutableStateOf(false)
+    val spread = Animatable(1f)
+    var motion: Job? = null
+    var gather: Job? = null
+    var lastTick = initial.roundToInt()
+    var hostSelection = Long.MIN_VALUE
 }
-
-private val FlingVelocity = 400.dp
-private val RailWidth = 26.dp
 
 @Composable
 private fun ShelfPagerHost(
-    colors: QuietColors,
-    palette: Palette,
-    state: ShelfPagerState,
-    listener: ShelfView.Listener,
-    groupListener: ShelfChromeListener,
+    colors: QuietColors, palette: Palette, state: ShelfPagerState,
+    listener: ShelfView.Listener, groupListener: ShelfChromeListener,
 ) {
     val pages = state.groups
     val ids = pages.map { it.id }
     val selectedId = state.selectedGroupId
-    val pagerState = rememberPagerState(initialPage = ids.indexOf(selectedId).coerceAtLeast(0)) { state.groups.size }
+    val control = remember { WheelControl(ids.indexOf(selectedId).coerceAtLeast(0).toFloat()) }
     val scope = rememberCoroutineScope()
-    val control = remember { PagerControl() }
-    val currentGroupListener by rememberUpdatedState(groupListener)
     val haptic = LocalHapticFeedback.current
-
-    /**
-     * The only place that animates the pager, so a new move or a finger always cancels the old one.
-     * [notify] is true for user moves: when the animation finishes uninterrupted, the host hears
-     * about the landing group once (and only if it differs from what the host already shows).
-     */
-    fun move(index: Int, notify: Boolean) {
-        control.job?.cancel()
-        control.job = scope.launch {
-            val target = index.coerceIn(0, (state.groups.size - 1).coerceAtLeast(0))
-            pagerState.animateScrollToPage(target)
-            if (!notify) return@launch
-            val landed = state.groups.getOrNull(pagerState.currentPage)?.id ?: return@launch
-            if (landed != state.selectedGroupId) currentGroupListener.onGroupSelected(landed)
+    val currentListener by rememberUpdatedState(groupListener)
+    val currentPages by rememberUpdatedState(pages)
+    fun publish() {
+        val index = ShelfOrbit.wrap(control.position.roundToInt(), currentPages.size)
+        state.updateMotion(true, currentPages.getOrNull(index)?.id ?: selectedId)
+        if (control.lastTick != control.position.roundToInt()) {
+            control.lastTick = control.position.roundToInt()
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         }
     }
-    fun settle(index: Int) = move(index, true)
-
-    // Selection that comes from the host: jump when the group list itself changed, glide otherwise.
+    fun begin() {
+        if (!state.interactive || pages.size < 2 || state.chrome?.managing == true) return
+        control.motion?.cancel()
+        control.gather?.cancel()
+        control.held = true
+        publish()
+        control.gather = scope.launch { control.spread.animateTo(0f, tween(160)) }
+    }
+    fun drag(delta: Float) {
+        if (!control.held || !delta.isFinite()) return
+        control.position += delta.coerceIn(-.8f, .8f)
+        publish()
+    }
+    fun settle(target: Int, notify: Boolean = true, velocity: Float = 0f) {
+        val expectedSelection = state.selectedGroupId
+        control.motion?.cancel()
+        control.gather?.cancel()
+        control.held = false
+        if (currentPages.isEmpty()) { state.updateMotion(false, selectedId); return }
+        state.updateMotion(true, currentPages[ShelfOrbit.wrap(target, currentPages.size)].id)
+        control.motion = scope.launch {
+            control.spread.animateTo(0f, tween(90))
+            val travel = Animatable(control.position)
+            travel.animateTo(target.toFloat(), spring(dampingRatio = .88f, stiffness = 340f), initialVelocity = velocity) {
+                control.position = value
+                publish()
+            }
+            control.position = target.toFloat()
+            publish()
+            control.spread.animateTo(1f, tween(290, easing = FastOutSlowInEasing))
+            val landed = currentPages.getOrNull(ShelfOrbit.wrap(target, currentPages.size)) ?: return@launch
+            // Rebase only when invisible neighbours have scattered; unlimited cycles cannot accumulate drift.
+            control.position = ShelfOrbit.wrap(target, currentPages.size).toFloat()
+            control.lastTick = control.position.roundToInt()
+            state.updateMotion(false, landed.id)
+            // A reload/accessibility selection made during motion takes precedence over this landing.
+            if (notify && state.selectedGroupId == expectedSelection && landed.id != state.selectedGroupId) {
+                currentListener.onGroupSelected(landed.id)
+            }
+            if (landed.id == state.selectedGroupId) {
+                val focused = state.getFocusedBookId(landed.id)
+                if (focused >= 0L) listener.onFocus(focused)
+            }
+        }
+    }
+    fun finish(velocity: Float) {
+        if (!control.held) return
+        settle(ShelfOrbit.snap(control.position, velocity, currentPages.size), velocity = velocity)
+    }
     val lastIds = remember { arrayOfNulls<List<Long>>(1) }
-    LaunchedEffect(selectedId, ids) {
-        val target = ids.indexOf(selectedId)
-        val structural = lastIds[0] != ids
-        lastIds[0] = ids
-        if (target < 0 || target >= pagerState.pageCount || control.dragging) return@LaunchedEffect
-        val aligned = pagerState.currentPageOffsetFraction == 0f
-        if (structural) {
-            control.job?.cancel()
-            if (pagerState.currentPage != target || !aligned) pagerState.scrollToPage(target)
-        } else if (pagerState.targetPage != target || !aligned) {
-            move(target, false)
+    LaunchedEffect(ids, selectedId, state.moving) {
+        val target = ids.indexOf(selectedId).coerceAtLeast(0)
+        val external = control.hostSelection != selectedId
+        control.hostSelection = selectedId
+        if (lastIds[0] != ids) {
+            lastIds[0] = ids
+            control.motion?.cancel(); control.gather?.cancel()
+            control.held = false; control.position = target.toFloat()
+            control.spread.snapTo(1f)
+            state.updateMotion(false, selectedId)
+        } else if ((external && state.moving) ||
+            (!state.moving && ShelfOrbit.wrap(control.position.roundToInt(), pages.size) != target)) {
+            settle(ShelfOrbit.nearest(control.position, target, pages.size).roundToInt(), notify = false)
         }
     }
-
-    BoxWithConstraints(Modifier.fillMaxSize()) {
+    LaunchedEffect(state.interactive, state.chrome?.managing) {
+        if (!state.interactive || state.chrome?.managing == true) {
+            control.motion?.cancel(); control.gather?.cancel(); control.held = false
+            control.position = ids.indexOf(state.selectedGroupId).coerceAtLeast(0).toFloat()
+            control.spread.snapTo(1f)
+            state.updateMotion(false, state.selectedGroupId)
+        }
+    }
+    DisposableEffect(state) {
+        onDispose {
+            control.motion?.cancel(); control.gather?.cancel()
+            state.updateMotion(false, state.selectedGroupId)
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxSize().background(colors.background).clipToBounds()) {
         val density = LocalDensity.current
-        val heightDp = maxHeight
+        val w = constraints.maxWidth.toFloat()
+        val h = constraints.maxHeight.toFloat()
         val topPx = with(density) { ShelfLayout.topReserve().roundToPx() }
-        val bottomPx = with(density) { ShelfLayout.bottomReserve(heightDp).roundToPx() }
-        val flingPx = with(density) { FlingVelocity.toPx() }
-        val zoneModifier = Modifier.pagerDrag(pagerState, control, flingPx, ::settle)
-
-        HorizontalPager(
-            state = pagerState,
-            modifier = Modifier.fillMaxSize(),
-            userScrollEnabled = false,
-            beyondViewportPageCount = 1,
-            key = { index -> pages.getOrNull(index)?.id ?: (-1L - index) },
-        ) { index ->
-            val page = pages.getOrNull(index)
-            if (page != null) ShelfPageView(page, index, palette, state, listener, pagerState, topPx, bottomPx)
+        val bottomPx = with(density) { ShelfLayout.bottomReserve(maxHeight).roundToPx() }
+        val visible = pages.mapIndexed { index, page ->
+            Triple(page, ShelfOrbit.nearest(control.position, index, pages.size) - control.position, index)
+        }.sortedBy { abs(it.second) }.take(3).sortedByDescending { abs(it.second) }
+        Box(Modifier.fillMaxSize().drawWithContent {
+            clipRect(top = topPx.toFloat()) { this@drawWithContent.drawContent() }
+        }) {
+            visible.forEach { (page, relative, _) ->
+                key(page.id) {
+                    val distance = abs(relative)
+                    val opacity = if (pages.size == 2) (1f - distance * .96f).coerceIn(0f, 1f)
+                        else (1f - distance * .23f).coerceIn(.3f, 1f)
+                    val scale = (1f - distance * .1f).coerceIn(.78f, 1f)
+                    ShelfPageView(
+                        page, palette, state, listener, topPx, bottomPx,
+                        Modifier.fillMaxSize().graphicsLayer {
+                            translationX = ShelfOrbit.offsetX(relative, control.spread.value, w, h)
+                            translationY = ShelfOrbit.offsetY(relative, control.spread.value, w, h)
+                            scaleX = scale; scaleY = scale
+                            transformOrigin = TransformOrigin(.46f, .46f)
+                            alpha = opacity
+                        },
+                    )
+                }
+            }
         }
-
-        // Header, left of the 立体/平面 switch (ShelfView keeps the switch itself).
-        Box(
-            Modifier.align(Alignment.TopStart)
-                .width((maxWidth - 176.dp).coerceAtLeast(0.dp))
-                .height(ShelfLayout.HeaderHeight)
-                .then(zoneModifier),
-        )
-        // Group-name row. The "分组" and "书源" buttons of the chrome sit above this and keep their taps.
-        Box(
-            Modifier.align(Alignment.TopStart)
-                .padding(top = ShelfLayout.HeaderHeight)
-                .fillMaxWidth()
-                .height(ShelfLayout.StripHeight)
-                .then(zoneModifier),
-        )
-        // An empty page has no books to pick, so the whole page below the strip moves the pager.
-        if (pages.getOrNull(pagerState.currentPage)?.books?.isEmpty() == true) {
-            Box(
-                Modifier.align(Alignment.TopStart)
-                    .padding(top = ShelfLayout.topReserve(), end = RailWidth + 12.dp)
-                    .fillMaxSize()
-                    .then(zoneModifier),
-            )
+        val beginNow by rememberUpdatedState(::begin)
+        val dragNow by rememberUpdatedState(::drag)
+        val finishNow by rememberUpdatedState(::finish)
+        val zone = Modifier.wheelDrag(state.interactive && pages.size > 1,
+            { beginNow() }, { dragNow(it) }, { finishNow(it) })
+        // Group motion owns header whitespace; book gestures continue to select/open within a cabin.
+        Box(Modifier.align(Alignment.TopStart).width((maxWidth - 176.dp).coerceAtLeast(0.dp))
+            .height(ShelfLayout.HeaderHeight).then(zone))
+        Box(Modifier.padding(top = ShelfLayout.HeaderHeight).fillMaxWidth()
+            .height(ShelfLayout.StripHeight).then(zone))
+        ShelfHeader(colors, state.moving)
+        if (!state.moving) {
+            val name = pages.firstOrNull { it.id == selectedId }?.name.orEmpty()
+            Text(name, color = colors.muted.copy(alpha = .15f), fontSize = 48.sp,
+                fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 22.dp, top = ShelfLayout.topReserve() + 4.dp, end = 24.dp))
         }
-
         if (pages.size > 1) {
-            GroupRail(
-                colors, pagerState, pages.size,
-                onTick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) },
-                onStart = { control.dragging = true },
-                onPick = { index -> settle(index) },
-                onEnd = { control.dragging = false },
-                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 6.dp),
-            )
+            WheelDial(colors, control.position, control.held, pages.size,
+                state.interactive && state.chrome?.managing != true, ::begin, ::drag, ::finish,
+                { step -> settle(control.position.roundToInt() + step) },
+                Modifier.align(Alignment.CenterEnd))
         }
     }
 }
 
 @Composable
-private fun ShelfPageView(
-    page: ShelfPage,
-    index: Int,
-    palette: Palette,
-    state: ShelfPagerState,
-    listener: ShelfView.Listener,
-    pagerState: PagerState,
-    topPx: Int,
-    bottomPx: Int,
-) {
-    AndroidView(
-        factory = { context ->
-            ShelfView(context, palette, PageListener(page.id, state, listener)).also { view ->
-                // A page created later must not replay a request the host made long ago.
-                view.tag = PageBinding().apply { request = state.focusRequestId() }
-                state.register(page.id, view)
-            }
-        },
-        modifier = Modifier.fillMaxSize(),
-        onRelease = { view -> state.unregister(page.id, view) },
-        update = { view ->
-            val binding = view.tag as PageBinding
-            view.setContentInsets(topPx, bottomPx)
-            view.setGroupTitle(page.name)
-            val hint = if (page.id == ShelfGroup.UNGROUPED_ID) "书架还是空的 · 点 + 导入" else "「${page.name}」还没有书"
-            if (binding.hint != hint) { binding.hint = hint; view.setEmptyHint(hint) }
-            if (binding.books != page.books) {
-                binding.books = page.books
-                view.setBooks(page.books, state.rememberedFocus(page.id))
-            }
-            if (state.isFreshRequest(binding.request)) {
-                binding.request = state.focusRequestId()
-                view.focusBook(state.requestedBook())
-            }
-            val current = index == pagerState.currentPage
-            view.isEnabled = state.interactive && current && !pagerState.isScrollInProgress
-            view.importantForAccessibility =
-                if (current) View.IMPORTANT_FOR_ACCESSIBILITY_YES else View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        },
-    )
-}
-
-/**
- * Horizontal drag that moves the pager under the finger, then settles on the nearest page, or
- * the neighbour in the fling direction. A cancelled or short drag falls back to the page it started on.
- */
-private fun Modifier.pagerDrag(
-    pagerState: PagerState,
-    control: PagerControl,
-    flingPx: Float,
-    settle: (Int) -> Unit,
-): Modifier = pointerInput(pagerState) {
-    awaitEachGesture {
-        val down = awaitFirstDown(requireUnconsumed = false)
-        // A tap on a moving pager freezes it; the settle below finishes the move.
-        val interrupted = control.job?.isActive == true
-        control.job?.cancel()
-        val start = (pagerState.currentPage + pagerState.currentPageOffsetFraction).roundToInt()
-        val tracker = VelocityTracker()
-        tracker.addPosition(down.uptimeMillis, down.position)
-        var moved = false
-        val slop = awaitHorizontalTouchSlopOrCancellation(down.id) { change, over ->
-            change.consume()
-            control.dragging = true
-            moved = true
-            tracker.addPosition(change.uptimeMillis, change.position)
-            pagerState.dispatchRawDelta(-over)
+private fun ShelfHeader(colors: QuietColors, moving: Boolean) {
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
+    val prefs = remember(context) { context.getSharedPreferences("shelf_display", Context.MODE_PRIVATE) }
+    var flat by remember { mutableStateOf(prefs.getBoolean("flat", false)) }
+    DisposableEffect(prefs) {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, name ->
+            if (name == "flat") flat = prefs.getBoolean("flat", false)
         }
-        if (slop != null) {
-            horizontalDrag(slop.id) { change ->
-                tracker.addPosition(change.uptimeMillis, change.position)
-                pagerState.dispatchRawDelta(-change.positionChange().x)
-                change.consume()
-            }
-        }
-        val velocity = if (moved) tracker.calculateVelocity().x else 0f
-        control.dragging = false
-        if (moved || interrupted) {
-            val position = pagerState.currentPage + pagerState.currentPageOffsetFraction
-            val target = when {
-                velocity < -flingPx -> start + 1
-                velocity > flingPx -> start - 1
-                else -> position.roundToInt()
-            }.coerceIn(start - 1, start + 1).coerceIn(0, (pagerState.pageCount - 1).coerceAtLeast(0))
-            settle(target)
-        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }
-}
-
-/**
- * Notched vertical rail. Every group has a notch; the marker follows the pager continuously
- * (also while the pager is dragged from the header) and a tap or drag picks one notch at a time.
- */
-@Composable
-private fun GroupRail(
-    colors: QuietColors,
-    pagerState: PagerState,
-    count: Int,
-    onTick: () -> Unit,
-    onStart: () -> Unit,
-    onPick: (Int) -> Unit,
-    onEnd: () -> Unit,
-    modifier: Modifier,
-) {
-    val height = (count * 30).coerceIn(90, 260).dp
-    val shape = RoundedCornerShape(RailWidth / 2)
-    val pick by rememberUpdatedState(onPick)
-    val tick by rememberUpdatedState(onTick)
-    val begin by rememberUpdatedState(onStart)
-    val finish by rememberUpdatedState(onEnd)
-    val total by rememberUpdatedState(count)
-    fun PointerInputScope.indexAt(y: Float): Int = ((y / size.height) * total).toInt().coerceIn(0, total - 1)
-    Box(
-        modifier
-            .width(RailWidth)
-            .height(height)
-            .clip(shape)
-            .background(colors.paper)
-            .border(1.dp, colors.hairline, shape)
-            .semantics {
-                contentDescription = "分组滑轨，当前第 ${pagerState.currentPage + 1} 组，共 $count 组"
-            }
-            .pointerInput(Unit) {
-                detectTapGestures { offset ->
-                    val target = indexAt(offset.y)
-                    if (target != pagerState.currentPage) { tick(); pick(target) }
-                }
-            }
-            .pointerInput(Unit) {
-                var last = -1
-                detectVerticalDragGestures(
-                    onDragStart = { offset -> begin(); last = indexAt(offset.y); if (last != pagerState.currentPage) { tick(); pick(last) } },
-                    onDragEnd = { last = -1; finish() },
-                    onDragCancel = { last = -1; finish() },
-                ) { change, _ ->
-                    val target = indexAt(change.position.y)
-                    if (target != last) {
-                        last = target
-                        tick()
-                        pick(target)
+    Row(Modifier.fillMaxWidth().height(ShelfLayout.HeaderHeight).background(colors.background)
+        .padding(horizontal = 22.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("书架", color = colors.ink, fontSize = 18.sp, modifier = Modifier.weight(1f))
+        Row(Modifier.clip(RoundedCornerShape(24.dp)).background(colors.paper).padding(3.dp)) {
+            listOf("立体", "平面").forEachIndexed { index, label ->
+                val active = flat == (index == 1)
+                Box(Modifier.clip(RoundedCornerShape(21.dp)).background(if (active) colors.selected else colors.paper)
+                    .clickable(enabled = !moving) {
+                        prefs.edit().putBoolean("flat", index == 1).apply()
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     }
+                    .semantics { selected = active }.padding(horizontal = 21.dp, vertical = 10.dp)) {
+                    Text(label, color = if (active) colors.accent else colors.ink, fontSize = 13.sp)
                 }
-            },
-    ) {
-        Canvas(Modifier.fillMaxSize()) {
-            val step = size.height / count
-            for (index in 0 until count) {
-                val y = step * (index + .5f)
-                drawLine(
-                    color = colors.muted.copy(alpha = .55f),
-                    start = Offset(size.width / 2 - size.width * .16f, y),
-                    end = Offset(size.width / 2 + size.width * .16f, y),
-                    strokeWidth = 1.5.dp.toPx(),
-                    cap = StrokeCap.Round,
-                )
             }
-            // Marker: slides with the pager, so a drag in the header moves it too.
-            val position = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
-                .coerceIn(0f, (count - 1).toFloat())
-            val markerHeight = 3.dp.toPx()
-            val markerWidth = size.width * .64f
-            drawRoundRect(
-                color = colors.accent,
-                topLeft = Offset((size.width - markerWidth) / 2, step * (position + .5f) - markerHeight / 2),
-                size = Size(markerWidth, markerHeight),
-                cornerRadius = CornerRadius(markerHeight / 2),
-            )
         }
+    }
+}
+
+@Composable
+private fun ShelfPageView(page: ShelfPage, palette: Palette, state: ShelfPagerState,
+    listener: ShelfView.Listener, topPx: Int, bottomPx: Int, modifier: Modifier) {
+    AndroidView(factory = { context ->
+        ShelfView(context, palette, PageListener(page.id, state, listener)).also { view ->
+            view.setCabinPresentation(true)
+            view.tag = PageBinding().apply { request = state.focusRequestId() }
+            state.register(page.id, view)
+        }
+    }, modifier = modifier, onRelease = { view ->
+        val focused = view.focusedBookId()
+        if (focused >= 0L) state.rememberFocus(page.id, focused)
+        state.unregister(page.id, view)
+    }, update = { view ->
+        val binding = view.tag as PageBinding
+        view.setContentInsets(topPx, bottomPx)
+        val hint = if (page.id == ShelfGroup.UNGROUPED_ID) "书架还是空的 · 点 + 导入" else "「${page.name}」还没有书"
+        if (binding.hint != hint) { binding.hint = hint; view.setEmptyHint(hint) }
+        if (binding.books != page.books) {
+            binding.books = page.books
+            view.setBooks(page.books, state.rememberedFocus(page.id))
+        }
+        if (state.isFreshRequest(binding.request)) {
+            binding.request = state.focusRequestId(); view.focusBook(state.requestedBook())
+        }
+        val live = page.id == state.selectedGroupId && !state.moving && state.interactive
+        view.isEnabled = live
+        view.importantForAccessibility = if (live) View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+    })
+}
+
+private fun Modifier.wheelDrag(enabled: Boolean, start: () -> Unit, drag: (Float) -> Unit,
+    end: (Float) -> Unit): Modifier = pointerInput(enabled) {
+    if (!enabled) return@pointerInput
+    val tracker = VelocityTracker()
+    val unit = size.width * .38f
+    detectDragGestures(onDragStart = { tracker.resetTracking(); start() },
+        onDragEnd = { val v = tracker.calculateVelocity(); end((-v.x + v.y) / unit.coerceAtLeast(1f)) },
+        onDragCancel = { end(0f) }) { change, delta ->
+        tracker.addPosition(change.uptimeMillis, change.position)
+        drag((-delta.x + delta.y) / unit.coerceAtLeast(1f)); change.consume()
+    }
+}
+
+@Composable
+private fun WheelDial(colors: QuietColors, position: Float, held: Boolean, count: Int, enabled: Boolean,
+    start: () -> Unit, drag: (Float) -> Unit, finish: (Float) -> Unit,
+    step: (Int) -> Unit, modifier: Modifier) {
+    val enlargement by animateFloatAsState(if (held) 1.10f else 1f, tween(140), label = "dialHold")
+    val currentStart by rememberUpdatedState(start)
+    val currentDrag by rememberUpdatedState(drag)
+    val currentFinish by rememberUpdatedState(finish)
+    val height = if (LocalConfiguration.current.screenHeightDp < 520) 124.dp else 166.dp
+    Canvas(modifier.width(height / 2 + 8.dp).height(height)
+        .graphicsLayer { scaleX = enlargement; scaleY = enlargement; transformOrigin = TransformOrigin(1f, .5f) }
+        .semantics {
+            contentDescription = "分组转盘，第 ${ShelfOrbit.wrap(position.roundToInt(), count) + 1} 组，共 $count 组"
+            customActions = listOf(CustomAccessibilityAction("上一组") { if (enabled) step(-1); enabled },
+                CustomAccessibilityAction("下一组") { if (enabled) step(1); enabled })
+        }.pointerInput(enabled) {
+            if (!enabled) return@pointerInput
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val center = Offset(size.width.toFloat(), size.height / 2f)
+                fun angle(p: Offset) = atan2(p.y - center.y, p.x - center.x)
+                var previous = angle(down.position)
+                var velocity = 0f
+                var released = false
+                var previousTime = down.uptimeMillis
+                currentStart(); down.consume()
+                try {
+                    do {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) {
+                            released = true
+                            if (change.uptimeMillis - previousTime > 100L) velocity = 0f
+                            break
+                        }
+                        if (event.changes.count { it.pressed } > 1) break
+                        val next = angle(change.position)
+                        var delta = next - previous
+                        while (delta > PI) delta -= (2 * PI).toFloat()
+                        while (delta < -PI) delta += (2 * PI).toFloat()
+                        val laneDelta = -delta / .23f
+                        val dt = (change.uptimeMillis - previousTime).coerceAtLeast(1L) / 1000f
+                        velocity = velocity * .45f + (laneDelta / dt).coerceIn(-18f, 18f) * .55f
+                        currentDrag(laneDelta)
+                        previous = next; previousTime = change.uptimeMillis
+                        change.consume()
+                    } while (true)
+                } finally { currentFinish(if (released) velocity else 0f) }
+            }
+        }) {
+        val center = Offset(size.width + 1.dp.toPx(), size.height / 2)
+        val radius = size.height / 2 - 3.dp.toPx()
+        drawCircle(colors.paper.copy(alpha = .97f), radius, center)
+        drawArc(colors.hairline, 90f, 180f, false,
+            topLeft = Offset(center.x - radius, center.y - radius), size = Size(radius * 2, radius * 2),
+            style = Stroke(1.dp.toPx()))
+        val fraction = position - floor(position)
+        for (tick in -8..8) {
+            val angle = PI.toFloat() + (tick - fraction) * .23f
+            if (angle < PI / 2 || angle > PI * 1.5) continue
+            val strong = abs(tick - fraction) < .36f
+            val inner = radius - if (strong) 17.dp.toPx() else 11.dp.toPx()
+            val outer = radius - 5.dp.toPx()
+            val direction = Offset(cos(angle), sin(angle))
+            drawLine(if (strong) colors.accent else colors.muted.copy(alpha = .5f),
+                center + direction * inner, center + direction * outer,
+                strokeWidth = if (strong) 2.8.dp.toPx() else 1.3.dp.toPx(), cap = StrokeCap.Round)
+        }
+        drawCircle(colors.accent, 3.dp.toPx(), Offset(center.x - radius + 24.dp.toPx(), center.y))
     }
 }

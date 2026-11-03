@@ -94,22 +94,7 @@ public final class SourceRepository {
             throw new SourceRuleException("导入内容过大（" + bytes + " 字节，上限 " + MAX_IMPORT_BYTES + " 字节）");
         }
 
-        List<JSONObject> payload = readPayload(json.trim());
-        List<BookSource> parsed = new ArrayList<>();
-        Map<String, BookSource> parsedById = new LinkedHashMap<>();
-        for (int i = 0; i < payload.size(); i++) {
-            JSONObject object = payload.get(i);
-            String hint = payload.size() == 1 ? "书源" : "第 " + (i + 1) + " 个书源";
-            BookSource source = BookSource.fromJson(object, hint);
-            BookSource sameId = parsedById.get(source.id);
-            if (sameId != null && !sameId.baseUrl.equalsIgnoreCase(source.baseUrl)) {
-                throw new SourceRuleException("导入内容里有多个书源共用 id " + source.id
-                        + " 却是不同站点，无法安全合并，未做任何修改");
-            }
-            parsedById.put(source.id, source);
-        }
-        parsed.addAll(parsedById.values());
-        if (parsed.isEmpty()) throw new SourceRuleException("没有找到可导入的书源");
+        List<BookSource> parsed = parseImport(json);
 
         List<BookSource> current = load();
         // Reject ambiguous identities before touching anything: a batch is all-or-nothing.
@@ -293,7 +278,30 @@ public final class SourceRepository {
         return cache;
     }
 
-    private List<JSONObject> readPayload(String text) throws SourceRuleException {
+    /**
+     * The pure parse step of {@link #importJson(String)}: native or Legado JSON (object, array or
+     * {@code {"sources":[...]}} envelope) to validated sources, de-duplicated by id. No I/O, so it is
+     * unit-testable without a {@code Context}.
+     */
+    static List<BookSource> parseImport(String json) throws SourceRuleException {
+        if (json == null || json.trim().isEmpty()) throw new SourceRuleException("导入内容为空");
+        List<JSONObject> payload = readPayload(json.trim());
+        Map<String, BookSource> parsedById = new LinkedHashMap<>();
+        for (int i = 0; i < payload.size(); i++) {
+            String hint = payload.size() == 1 ? "书源" : "第 " + (i + 1) + " 个书源";
+            BookSource source = BookSource.fromJson(payload.get(i), hint);
+            BookSource sameId = parsedById.get(source.id);
+            if (sameId != null && !sameId.baseUrl.equalsIgnoreCase(source.baseUrl)) {
+                throw new SourceRuleException("导入内容里有多个书源共用 id " + source.id
+                        + " 却是不同站点，无法安全合并，未做任何修改");
+            }
+            parsedById.put(source.id, source);
+        }
+        if (parsedById.isEmpty()) throw new SourceRuleException("没有找到可导入的书源");
+        return new ArrayList<>(parsedById.values());
+    }
+
+    private static List<JSONObject> readPayload(String text) throws SourceRuleException {
         List<JSONObject> objects = new ArrayList<>();
         char first = text.charAt(0);
         if (first == '[') {

@@ -27,7 +27,8 @@ import org.jsoup.nodes.Element;
  * {@code "css selector@attr"}. {@code @text} means {@code Element.text()}, {@code @html} means
  * {@code Element.html()}, {@code @ownText} means {@code Element.ownText()}, any other suffix is read
  * by {@code Element.attr(...)}; {@code href}/{@code src}-like attributes are resolved against the
- * page URL. There is no JavaScript, no XPath and no Legado syntax — see {@code docs/书源格式.md}.</p>
+ * page URL. A limited Legado JSON adapter accepts explicit {@code @css:} rules; there is no
+ * JavaScript or XPath execution — see {@code docs/书源格式.md}.</p>
  */
 public final class BookSource {
 
@@ -156,6 +157,11 @@ public final class BookSource {
      */
     public static BookSource fromJson(JSONObject json, String fallbackLabel) throws SourceRuleException {
         if (json == null) throw new SourceRuleException(label(fallbackLabel) + "不是有效的 JSON 对象");
+
+        // Legado sources are converted to this format first (or rejected with a field-specific reason).
+        if (LegadoSourceMapper.looksLikeLegado(json)) {
+            return fromJson(LegadoSourceMapper.toNative(json), fallbackLabel);
+        }
 
         if (json.has("schema") && !json.isNull("schema")) {
             Object schema = json.opt("schema");

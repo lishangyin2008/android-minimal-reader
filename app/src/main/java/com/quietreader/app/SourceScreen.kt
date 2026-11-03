@@ -255,15 +255,20 @@ private const val SEARCH_PARALLELISM = 3
 internal fun chapterHeading(title: String, number: Int): String =
     NetworkChapterHeading.format(title, number)
 
+/** Screen colours come from the shared app chrome [Palette] so 书源 matches shelf, nav and menu. */
 internal class Palette2(val dark: Boolean) {
-    val bg = Color(if (dark) 0xFF191C1B else 0xFFF4EFE7)
-    val ink = Color(if (dark) 0xFFE7E5DE else 0xFF303731)
-    val muted = Color(if (dark) 0xFFADB2AA else 0xFF777D73)
-    val panel = Color(if (dark) 0xFF242925 else 0xFFFBF7EE)
-    val rim = Color(if (dark) 0xFF3A413C else 0xFFE2DACB)
-    val accent = Color(if (dark) 0xFF8FB59A else 0xFF4F7A5C)
-    val onAccent = Color(if (dark) 0xFF14211A else 0xFFFFFFFF)
-    val danger = Color(if (dark) 0xFFE08A7A else 0xFFB3503F)
+    private val p = Palette(dark)
+    val bg = Color(p.background)
+    val ink = Color(p.ink)
+    val muted = Color(p.muted)
+    val panel = Color(p.paper)
+    /** Fill of disabled buttons. */
+    val rim = Color(p.field)
+    val accent = Color(p.accent)
+    val onAccent = Color(p.onAccent)
+    val danger = Color(p.danger)
+    /** Fill for the selected row or chip. */
+    val selected = Color(p.selected)
 }
 
 internal sealed class Route {
@@ -1194,7 +1199,7 @@ private fun Btn(
 ) {
     val tone = if (danger) ui.danger else ui.accent
     val bg = if (filled) tone else ui.panel
-    val fg = if (filled) (if (danger) Color.White else ui.onAccent) else tone
+    val fg = if (filled) ui.onAccent else tone
     Box(
         modifier = Modifier
             .heightIn(min = 40.dp)
@@ -1390,7 +1395,12 @@ private fun SourcesTab(c: SourceController, ui: Palette2) {
                 Spacer(Modifier.height(6.dp))
                 Btn(if (c.importBusy) "下载中…" else "从链接导入", ui, { c.importLink(c.importUrlText) }, enabled = !c.importBusy, filled = true)
                 Spacer(Modifier.height(6.dp))
-                Label("导入失败不会改动已有书源。书源只支持 CSS 选择器规则，不支持 JavaScript 与 Legado 语法。", ui.muted, 12)
+                Label(
+                    "支持 Legado JSON 的简单 @css: 规则子集（搜索、目录、正文及详情页目录链接）。" +
+                        "默认链式规则、脚本、XPath、JSONPath、自定义请求头与复杂请求暂不支持，" +
+                        "导入时会指出具体字段和原因。搜索只取第一页，导入失败不会改动已有书源。",
+                    ui.muted, 12,
+                )
             }
             Spacer(Modifier.height(10.dp))
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {

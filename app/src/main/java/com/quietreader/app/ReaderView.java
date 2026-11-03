@@ -47,8 +47,11 @@ final class ReaderView extends View implements PaginationTask.Callback {
         Theme(boolean dark, int paper, int ink, int muted) {
             this.dark = dark; this.paper = paper; this.ink = ink; this.muted = muted;
         }
-        static Theme of(Palette palette) { return new Theme(palette.dark, palette.paper, palette.ink, palette.muted); }
     }
+
+    /** Reading paper, independent of the blue/white app chrome Palette. */
+    private static final Theme PAPER_LIGHT = new Theme(false, 0xFFFBF7EE, 0xFF303731, 0xFF777D73);
+    private static final Theme PAPER_DARK = new Theme(true, 0xFF242925, 0xFFE7E5DE, 0xFFADB2AA);
 
     private static final int THEME_SYSTEM = 0, THEME_LIGHT = 1, THEME_DARK = 2, THEME_WARM = 3;
     private static final int MAX_BOOKMARKS = 200;
@@ -246,10 +249,10 @@ final class ReaderView extends View implements PaginationTask.Callback {
     }
 
     private void applyTheme() {
-        colors = themeMode == THEME_LIGHT ? Theme.of(new Palette(false))
-                : themeMode == THEME_DARK ? Theme.of(new Palette(true))
+        colors = themeMode == THEME_LIGHT ? PAPER_LIGHT
+                : themeMode == THEME_DARK ? PAPER_DARK
                 : themeMode == THEME_WARM ? new Theme(false, 0xFFF1E3C6, 0xFF4A3B2A, 0xFF8A7A5E)
-                : Theme.of(systemPalette);
+                : (systemPalette.dark ? PAPER_DARK : PAPER_LIGHT);
         controlsContext = getContext();
         body.setColor(colors.ink);
         chrome.setColor(colors.muted);
@@ -323,8 +326,9 @@ final class ReaderView extends View implements PaginationTask.Callback {
         LinearLayout content = panel();
         content.addView(label("选择纸张与光线，让阅读安静下来。", 13, true));
         String[] names = {"跟随系统", "明亮", "暗色", "暖纸"};
-        int[] papers = {systemPalette.paper, 0xfffbf7ee, 0xff242925, 0xfff1e3c6};
-        int[] inks = {systemPalette.ink, 0xff303731, 0xffe7e5de, 0xff4a3b2a};
+        Theme system = systemPalette.dark ? PAPER_DARK : PAPER_LIGHT;
+        int[] papers = {system.paper, 0xfffbf7ee, 0xff242925, 0xfff1e3c6};
+        int[] inks = {system.ink, 0xff303731, 0xffe7e5de, 0xff4a3b2a};
         for (int rowIndex = 0; rowIndex < 2; rowIndex++) {
             LinearLayout row = new LinearLayout(controlsContext);
             for (int column = 0; column < 2; column++) {
@@ -445,7 +449,7 @@ final class ReaderView extends View implements PaginationTask.Callback {
             LinearLayout row = new LinearLayout(controlsContext);
             row.setGravity(android.view.Gravity.CENTER_VERTICAL);
             row.setPadding(dp(12), dp(6), dp(6), dp(6));
-            row.setBackground(surface(colors.dark ? 0xff363e39 : 0xfff1f1ea, 0x18808080, 16));
+            row.setBackground(surface(chrome().field, chrome().hairline, 16));
             TextView label = label(mark.label, 15, false);
             label.setMinHeight(minimum);
             label.setGravity(android.view.Gravity.CENTER_VERTICAL);
@@ -495,8 +499,7 @@ final class ReaderView extends View implements PaginationTask.Callback {
                     row.setTypeface(Typeface.create("sans-serif", selected ? Typeface.BOLD : Typeface.NORMAL));
                     row.setPadding(dp(14), dp(16), dp(14), dp(16));
                     row.setMinHeight(dp(56));
-                    row.setBackground(surface(selected ? (colors.dark ? 0xff34483c : 0xffe4ece2)
-                            : (colors.dark ? 0xff2b332e : 0xfffaf9f4), 0x00000000, 15));
+                    row.setBackground(surface(selected ? chrome().selected : chrome().paper, 0x00000000, 15));
                     row.setSelected(selected);
                     return row;
                 }
@@ -528,7 +531,8 @@ final class ReaderView extends View implements PaginationTask.Callback {
     }
 
     private int dp(int value) { return Math.round(value * density); }
-    private int accent() { return colors.dark ? 0xffb9d4bf : 0xff3d6550; }
+    private Palette chrome() { return new Palette(colors.dark); }
+    private int accent() { return chrome().accent; }
 
     private android.graphics.drawable.GradientDrawable surface(int fill, int rim, int radius) {
         android.graphics.drawable.GradientDrawable shape = new android.graphics.drawable.GradientDrawable();
@@ -575,9 +579,9 @@ final class ReaderView extends View implements PaginationTask.Callback {
         view.setMinHeight(dp(48));
         view.setPadding(dp(16), dp(12), dp(16), dp(12));
         view.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        view.setTextColor(primary ? (colors.dark ? 0xff203326 : 0xfffbfff9) : accent());
-        view.setBackground(surface(primary ? accent() : (colors.dark ? 0xff374039 : 0xffe9eee6),
-                primary ? 0x40ffffff : 0x18808080, 18));
+        view.setTextColor(primary ? chrome().onAccent : accent());
+        view.setBackground(surface(primary ? accent() : chrome().selected,
+                primary ? 0x40ffffff : chrome().hairline, 18));
         press(view, click);
         return view;
     }

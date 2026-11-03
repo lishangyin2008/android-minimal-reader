@@ -1,0 +1,27 @@
+[
+  {
+    "bookSourceName": "示例 Legado 站点（example.org 演示规则）",
+    "bookSourceUrl": "https://example.org",
+    "bookSourceType": 0,
+    "enabled": true,
+    "searchUrl": "/search?q={{key}}&page={{page}}",
+    "ruleSearch": {
+      "bookList": "@css:div.result-list > div.result-item",
+      "name": "@css:h3.result-title > a@text",
+      "author": "@css:p.result-author@text",
+      "bookUrl": "@css:h3.result-title > a@href",
+      "coverUrl": "@css:img.result-cover@src"
+    },
+    "ruleBookInfo": {
+      "tocUrl": "@css:div.book-meta > a.toc-link@href"
+    },
+    "ruleToc": {
+      "chapterList": "@css:ul.chapter-list > li",
+      "chapterName": "@css:a@text",
+      "chapterUrl": "@css:a@href"
+    },
+    "ruleContent": {
+      "content": "@css:div#chapter-content"
+    }
+  }
+]

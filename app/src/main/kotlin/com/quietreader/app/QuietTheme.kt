@@ -21,13 +21,15 @@ internal class QuietColors(palette: Palette) {
     val paper = Color(palette.paper)
     val ink = Color(palette.ink)
     val muted = Color(palette.muted)
-    val accent = if (palette.dark) Color(0xFF9DB9A1) else Color(0xFF446B54)
+    val accent = Color(palette.accent)
     /** Text and icons that sit on [accent]. */
-    val onAccent = if (palette.dark) Color(0xFF16201A) else Color(0xFFFBF7EE)
-    val hairline = if (palette.dark) Color(0x33E7E5DE) else Color(0x29303731)
-    val scrim = if (palette.dark) Color(0x99070D0B) else Color(0x66313B35)
-    /** Quiet fill for secondary buttons and slider tracks: a step away from [paper] toward [ink]. */
-    val field = lerp(paper, ink, if (palette.dark) 0.10f else 0.06f)
+    val onAccent = Color(palette.onAccent)
+    val hairline = Color(palette.hairline)
+    val scrim = Color(palette.scrim)
+    /** Fill for selected rows and tinted primary surfaces. */
+    val selected = Color(palette.selected)
+    /** Quiet fill for secondary buttons and slider tracks. */
+    val field = Color(palette.field)
 }
 
 /**
@@ -70,7 +72,7 @@ private fun rikkaColors(c: QuietColors): RikkaColors {
         scrim = c.scrim,
         inverseSurface = c.ink,
         onInverseSurface = c.background,
-        primaryTinted = c.field,
+        primaryTinted = c.selected,
         onPrimaryTinted = c.ink,
         primaryHover = lerp(c.accent, c.ink, 0.10f),
         primaryPressed = pressed,
@@ -90,7 +92,7 @@ private fun miuixColors(c: QuietColors) = if (c.dark) {
         disabledPrimaryButton = c.accent.copy(alpha = 0.35f),
         disabledOnPrimaryButton = c.onAccent.copy(alpha = 0.6f),
         disabledPrimarySlider = c.accent.copy(alpha = 0.4f),
-        primaryContainer = c.field,
+        primaryContainer = c.selected,
         onPrimaryContainer = c.ink,
         secondary = c.field,
         secondaryVariant = c.field,
