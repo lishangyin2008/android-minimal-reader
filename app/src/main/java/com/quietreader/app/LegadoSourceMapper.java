@@ -13,9 +13,10 @@ import org.json.JSONObject;
  * an imported Legado source is stored and exported as a native source.
  *
  * <p>Nothing here evaluates Legado rules. A rule is converted only when its meaning is identical in
- * the native engine: it must start with {@code @css:} and have the shape {@code @css:selector@attr}
- * (list rules have no {@code @attr}; content may use {@code @text}). Everything else — JavaScript, XPath, JSONPath,
- * Legado's default {@code class.x@tag.a@text} syntax, regex replacement, rule combinators, POST or
+ * the native engine: either {@code @css:selector@attr} (list rules have no {@code @attr}; content
+ * may use {@code @text}) or the bounded default syntax {@code class.x@tag.a.0@href} compiled by
+ * {@link LegadoDefaultRule} (class./id./tag. steps, one non-negative index each, explicit terminal). Everything else — JavaScript, XPath, JSONPath,
+ * bare CSS in default syntax, regex replacement, rule combinators, POST or
  * other URL options, login, custom headers, paging — is rejected with a message naming the Legado
  * field, instead of being imported and failing (or worse, behaving differently) later.</p>
  *
@@ -228,10 +229,7 @@ final class LegadoSourceMapper {
         if (s.contains("&&") || s.contains("||") || s.contains("%%")) {
             throw problem(who, field, "含 && / || / %% 规则组合，暂不支持", s);
         }
-        if (!lower.startsWith("@css:")) {
-            throw problem(who, field, "不是 @css: 规则。Legado 默认规则语法（class.x@tag.a@text）或无前缀写法"
-                    + "与 CSS 含义不同，不会被猜测转换，请改写为 @css:选择器@属性", s);
-        }
+        if (!lower.startsWith("@css:")) return defaultRule(who, field, s, kind);
 
         String body = s.substring("@css:".length()).trim();
         String attr = "";
@@ -269,6 +267,36 @@ final class LegadoSourceMapper {
                             + "避免含义被猜测", s);
                 }
                 return body + "@" + attr;
+        }
+    }
+
+    /**
+     * Legado default syntax ({@code class.x@tag.a.0@href}), compiled by {@link LegadoDefaultRule} and
+     * stored in its canonical {@code legado:} form so the native engine evaluates it with Legado's
+     * per-parent index semantics. Anything outside the bounded grammar is refused here.
+     */
+    private static String defaultRule(String who, String field, String s, Kind kind) throws SourceRuleException {
+        LegadoDefaultRule compiled;
+        try {
+            compiled = LegadoDefaultRule.parse(s);
+        } catch (SourceRuleException unsupported) {
+            throw problem(who, field, unsupported.getMessage(), s);
+        }
+        switch (kind) {
+            case LIST:
+                if (compiled.hasTerminal()) throw problem(who, field, "列表规则不能以 text 或属性结尾", s);
+                return compiled.canonical();
+            case CONTENT:
+                if (compiled.hasTerminal() && !"text".equals(compiled.terminal())) {
+                    throw problem(who, field, "正文规则只支持以 text 结尾（或不写结尾），其他结尾会改变结果", s);
+                }
+                if (!compiled.hasSteps()) throw problem(who, field, "正文规则需要至少一个 class./id./tag. 步骤", s);
+                return compiled.withoutTerminal().canonical();
+            default:
+                if (!compiled.hasTerminal()) {
+                    throw problem(who, field, "需要显式的结尾（如 text、href、src 或属性名），避免含义被猜测", s);
+                }
+                return compiled.canonical();
         }
     }
 

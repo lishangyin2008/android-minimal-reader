@@ -78,6 +78,33 @@ final class ShelfView extends View {
     /** The orbit host owns stationary chrome; cabins draw only books and empty-state text. */
     private boolean cabinPresentation;
     void setCabinPresentation(boolean value) { cabinPresentation = value; invalidate(); }
+
+    /**
+     * Orbit displacement of this cabin. The view itself stays screen-sized and fixed, so no view or
+     * layer boundary can cut a book that is merely moving; the content is translated inside it.
+     */
+    private float cabinTx, cabinTy;
+    private final float[] cabinVisible = new float[4];
+    private final float[] gridBand = new float[4];
+
+    void setCabinOffset(float tx, float ty) {
+        float nx = Float.isNaN(tx) || Float.isInfinite(tx) ? 0f : tx;
+        float ny = Float.isNaN(ty) || Float.isInfinite(ty) ? 0f : ty;
+        if (nx == cabinTx && ny == cabinTy) return;
+        cabinTx = nx;
+        cabinTy = ny;
+        invalidate();
+    }
+
+    /**
+     * Cabins are stacked full-screen views, so only the settled, enabled one may take touches. A
+     * cabin that is disabled or displaced reports no hit and lets the touch fall through.
+     */
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        if (cabinPresentation && (!isEnabled() || cabinTx != 0f || cabinTy != 0f)) return false;
+        return super.dispatchTouchEvent(event);
+    }
+    void setSelectionLift(float value) { model.setSelectionLift(value); invalidate(); }
     private final Paint titlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     /**
      * Several shelves can be alive at once (one per group); the 立体/平面 choice lives in
@@ -270,20 +297,45 @@ final class ShelfView extends View {
         int w = getWidth(), h = getHeight();
         if (w <= 0 || h <= 0) return;
         if (!cabinPresentation) drawGroupTitle(c);
-        if (books.isEmpty()) { drawEmpty(c, w, h); if (!cabinPresentation) drawHeader(c); return; }
+        if (books.isEmpty()) {
+            int saved = c.save();
+            translateIntoCabin(c, w, h);
+            drawEmpty(c, w, h);
+            c.restoreToCount(saved);
+            if (!cabinPresentation) drawHeader(c);
+            return;
+        }
+        // Layers are opened at the fixed screen bounds, before the cabin offset, so a displaced
+        // cabin is never cropped to its own (moved) rectangle.
         if (modeProgress < 1f) {
             int layer = c.saveLayerAlpha(0, 0, w, h, Math.round(255 * (1f - modeProgress)));
+            translateIntoCabin(c, w, h);
             c.translate(0, -dp(12) * modeProgress);
             drawArchive(c);
             c.restoreToCount(layer);
         }
         if (modeProgress > 0f) {
             int layer = c.saveLayerAlpha(0, 0, w, h, Math.round(255 * modeProgress));
+            translateIntoCabin(c, w, h);
             c.translate(0, dp(16) * (1f - modeProgress));
             drawGrid(c);
             c.restoreToCount(layer);
         }
         if (!cabinPresentation) drawHeader(c);
+    }
+
+    /**
+     * Moves the canvas by the orbit offset and keeps the visible part of the screen as the clip, so
+     * the renderer's culling (which reads the clip bounds) sees exactly what is on screen.
+     */
+    private void translateIntoCabin(Canvas c, int w, int h) {
+        if (cabinTx == 0f && cabinTy == 0f) return;
+        if (!ShelfOrbit.visibleLocalRect(cabinTx, cabinTy, w, h, insetTop, cabinVisible)) {
+            c.clipRect(0, 0, 0, 0);
+            return;
+        }
+        c.translate(cabinTx, cabinTy);
+        c.clipRect(cabinVisible[0], cabinVisible[1], cabinVisible[2], cabinVisible[3]);
     }
 
     private void drawArchive(Canvas c) {
@@ -321,11 +373,14 @@ final class ShelfView extends View {
     private void drawGrid(Canvas c) {
         configureGrid();
         int saved = c.save();
-        c.clipRect(0, headerBottom(), getWidth(), gridBottom());
+        // Fixed screen band expressed in cabin-local pixels: neither the clip nor the row
+        // enumeration moves with a displaced cabin, so exposed rows render.
+        ShelfOrbit.gridClip(cabinTx, cabinTy, getWidth(), headerBottom(), gridBottom(), gridBand);
+        c.clipRect(gridBand[0], gridBand[1], gridBand[2], gridBand[3]);
         c.translate(0, closePull);
         for (int i = 0; i < books.size(); i++) {
             float y = grid.y(i, gridScroll);
-            if (y > gridBottom() || y + grid.rowHeight < headerBottom()) continue;
+            if (!ShelfOrbit.rowVisible(y, grid.rowHeight, gridBand[1], gridBand[3])) continue;
             Book book = books.get(i);
             scratch.set(grid.x(i), y, grid.x(i) + grid.coverWidth, y + grid.coverHeight);
             surfacePaint.setColor(colors.dark ? 0x35000000 : 0x16374760);

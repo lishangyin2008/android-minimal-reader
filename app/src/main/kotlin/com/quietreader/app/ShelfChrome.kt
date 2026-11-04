@@ -4,6 +4,8 @@ import android.content.Context
 import android.view.View
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -83,6 +86,8 @@ interface ShelfChromeListener {
     fun onMoveBook(groupId: Long)
     /** The "书源" button. The host decides what opens. */
     fun onSources()
+    fun onAddDemoShelves()
+    fun onClearDemoShelves()
 }
 
 /** Plain observable holder so Java can push data without touching Compose types. */
@@ -307,10 +312,12 @@ private fun ManageSheet(colors: QuietColors, state: ShelfChromeState, listener: 
             Modifier
                 .padding(20.dp)
                 .widthIn(max = 560.dp)
+                .heightIn(max = (LocalConfiguration.current.screenHeightDp - 80).coerceAtLeast(120).dp)
                 .clip(RoundedCornerShape(18.dp))
                 .background(colors.paper)
                 .border(1.dp, colors.hairline, RoundedCornerShape(18.dp))
                 .clickable(interactionSource = null, indication = null) { }
+                .verticalScroll(rememberScrollState())
                 .padding(18.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -396,6 +403,14 @@ private fun ManageSheet(colors: QuietColors, state: ShelfChromeState, listener: 
                 Text("删除分组不会删除书，书会回到「未分组」", color = colors.muted, fontSize = 12.sp)
             }
             Separator(Modifier.padding(vertical = 10.dp), color = colors.hairline)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(text = "添加演示书架", onClick = { listener.onAddDemoShelves() },
+                    variant = ButtonVariant.Outline, size = ButtonSize.Sm)
+                Button(text = "清除演示数据", onClick = { listener.onClearDemoShelves() },
+                    variant = ButtonVariant.Ghost, size = ButtonSize.Sm)
+            }
+            Text("5 组原创演示书，每组 12 本；清除只移除演示数据。", color = colors.muted,
+                fontSize = 11.sp, modifier = Modifier.padding(vertical = 6.dp))
             if (mode == InputMode.None) {
                 Button(
                     text = "新建分组",

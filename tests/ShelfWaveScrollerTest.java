@@ -13,6 +13,8 @@ public final class ShelfWaveScrollerTest {
     private static final float DENSITY = 2.5f;    // DisplayMetrics.density
     private static final float MIN_VEL_BOOKS = (float) (50.0 * DENSITY / PITCH); // = 0.41667 本/秒
     private static final long FRAME_MS = 16;
+    /** beta04 reference friction / landing spring of the projection (independent of the class constants). */
+    private static final double REF_DRAG_RATE = 4.8, REF_OMEGA = 13.0;
 
     private static int checks;
 
@@ -22,6 +24,7 @@ public final class ShelfWaveScrollerTest {
         releaseSmallSnapsNearest();
         releaseDirectionalProjection();
         runwayCorrection();
+        modestInertiaAndMonotonicSnap();
         releaseClampedAtEnds();
         cancelDrag();
         degenerateCounts();
@@ -79,9 +82,9 @@ public final class ShelfWaveScrollerTest {
         double speed = Math.abs(scroll);
         double minimum = 50.0 * DENSITY / PITCH;
         double release = speed >= minimum && speed > 0 ? scroll : 0.0;
-        double destination = Math.round(position + release / 4.4);
-        if (release != 0 && (destination - position) * Math.signum(release) < speed / 12.0) {
-            double runway = position + release / 12.0;
+        double destination = Math.round(position + release / REF_DRAG_RATE);
+        if (release != 0 && (destination - position) * Math.signum(release) < speed / REF_OMEGA) {
+            double runway = position + release / REF_OMEGA;
             destination = release > 0 ? Math.ceil(runway) : Math.floor(runway);
         }
         int lane = (int) Math.round(destination);
@@ -209,7 +212,7 @@ public final class ShelfWaveScrollerTest {
     // ------------------------------------------------------------------ 方向性投影
 
     private static void releaseDirectionalProjection() {
-        // 800px/s 左甩 = 2.667 本/秒；投影 800/300/4.4 = 0.606 本 -> 3.606 取整到 4
+        // 800px/s 左甩 = 2.667 本/秒；投影 800/300/4.8 = 0.556 本 -> 3.606 取整到 4
         ShelfWaveScroller one = shelf(10, 3);
         int expected = projectedLane(3, -800, 10);
         check(expected == 4, "independent reference formula projects 3 -> 4");
@@ -239,6 +242,37 @@ public final class ShelfWaveScrollerTest {
         edge.endDrag(-8000, PITCH, DENSITY);
         check(!edge.isAnimating(), "outward fling at the last book stops immediately");
         near(edge.position(), 9, 0, "outward fling at the last book stays clamped");
+    }
+
+    // ------------------------------------------------------------------ beta04 阻尼：惯性适度、落点单调
+
+    private static void modestInertiaAndMonotonicSnap() {
+        // 2000px/s（6.67 本/秒）的快甩只比最近一本多带走一本：旧的 4.4 摩擦会落在 +2。
+        ShelfWaveScroller fast = shelf(40, 3);
+        fast.endDrag(-2000, PITCH, DENSITY);
+        settle(fast, 4f, true, 400, "2000px/s fling carries only one book");
+        check(fast.focus() == 4, "a 2000px/s fling lands one book ahead, not two");
+
+        // 扫描 0..6000px/s：落点随速度单调不减，且位移不超过物理上限 speed/4.6 + 1 本。
+        int previous = 20;
+        for (int speed = 0; speed <= 6000; speed += 50) {
+            ShelfWaveScroller scroller = shelf(40, 20);
+            scroller.endDrag(-speed, PITCH, DENSITY);
+            int guard = 0;
+            while (scroller.isAnimating() && guard++ < 2000) scroller.advance(FRAME_MS);
+            check(!scroller.isAnimating(), "sweep " + speed + "px/s settles");
+            int lane = scroller.focus();
+            check(lane >= previous, "snap lane never decreases with speed at " + speed + "px/s");
+            check(lane - 20 <= (speed / PITCH) / 4.6 + 1.0, "inertia stays modest at " + speed + "px/s");
+            check(lane == projectedLane(20, -speed, 40), "sweep lane matches the reference at " + speed + "px/s");
+            previous = lane;
+        }
+
+        // 同样的单本吸附既要有动画，也要在1.2 秒内静止（更强的阻尼，没有拖尾）。
+        ShelfWaveScroller snap = shelf(10, 3);
+        snap.endDrag(-800, PITCH, DENSITY);
+        int frames = settle(snap, 4f, true, 200, "one-book snap");
+        check(frames * FRAME_MS <= 1200, "one-book snap rests within 1.2s, took " + frames * FRAME_MS + "ms");
     }
 
     // ------------------------------------------------------------------ 续跑修正（runway）
@@ -379,7 +413,7 @@ public final class ShelfWaveScrollerTest {
 
     private static void robustness() {
         // pitch 变化（旋转/尺寸变化）时，同一位置的投影仍然按新 pitch 计算。
-        // pitch=600、600px/s => 1.0 本/秒；投影 3+1/4.4=3.227 取整 3，跑道修正 ceil(3+1/12)=4
+        // pitch=600、600px/s => 1.0 本/秒；投影 3+1/4.8=3.208 取整 3，跑道修正 ceil(3+1/13)=4
         ShelfWaveScroller scroller = shelf(10, 3);
         scroller.endDrag(-600, 600f, DENSITY);
         settle(scroller, 4f, true, 400, "different pitch");

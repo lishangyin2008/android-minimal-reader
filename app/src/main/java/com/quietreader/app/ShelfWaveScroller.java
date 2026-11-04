@@ -42,8 +42,8 @@ package com.quietreader.app;
 final class ShelfWaveScroller {
 
     // ---- 参考常量（归档：dart 文件行号见类注释） ----
-    private static final double DRAG_RATE = 4.4;          // archive_scroll_simulation.dart:58
-    private static final double OMEGA = 12.0;             // archive_scroll_simulation.dart:59
+    private static final double DRAG_RATE = 4.8;          // archive_scroll_simulation.dart:58
+    private static final double OMEGA = 13.0;             // archive_scroll_simulation.dart:59
     private static final double HANDOFF_SPEED = 4.0;      // dart:30 的 pitch*4 / pitch，单位：本/秒
     private static final double MIN_FLING_VELOCITY_PX = 50.0;   // Flutter ScrollPhysics.minFlingVelocity（logical px/s）
     private static final double TOL_DISTANCE_PX = .01;    // dart:52 min(tolerance.distance, .01)

@@ -171,14 +171,14 @@ final class ShelfWaveRenderer {
         if (!prepareGeometry(model, density)) return;
         final float offX = -scrollPx, offY = dragPull;
         final float focus = model.focus();
-        final int edge = Math.max(1, model.edgeSlots());
         int count = books.size();
         if (model.count() > 0) count = Math.min(count, model.count());
-        // ref archive_wave.dart:1459-1466 — only slots that can overlap the viewport are mounted.
-        final int first = Math.max(0, (int) Math.floor(focus) - edge - 1);
-        final int last = Math.min(count - 1, (int) Math.ceil(focus) + edge + 1);
-        if (first > last) return;
         canvas.getClipBounds(clip);
+        // ref archive_wave.dart:1459-1466 — only slots that can overlap the clip are mounted; a
+        // displaced cabin's clip reaches past the viewport, so the range grows by that strip (capped).
+        final int first = model.firstCandidate(clip.left);
+        final int last = Math.min(count - 1, model.lastCandidate(clip.right));
+        if (first > last) return;
         // ref archive_wave.dart:1325-1373 — one visibility projection shared by both passes.
         if (visibleFlags.length < count) visibleFlags = java.util.Arrays.copyOf(visibleFlags, count);
         for (int i = first; i <= last; i++) visibleFlags[i] = visible(model, i, offX, offY);

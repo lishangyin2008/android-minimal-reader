@@ -223,7 +223,8 @@ public final class SourceClient {
         Document document = Jsoup.parse(page.body, page.url);
         checkCancelled(deadline);
 
-        Elements rows = document.select(listSelector(source.search.list, "搜索列表选择器 search.list"));
+        listSelector(source.search.list, "搜索列表选择器 search.list");
+        Elements rows = source.search.list.select(document);
         if (rows.isEmpty()) {
             throw new SourceRuleException("搜索列表选择器没有匹配到任何条目（站点结构可能已变化）："
                     + source.search.list.raw());
@@ -335,7 +336,8 @@ public final class SourceClient {
         }
         checkCancelled(deadline);
 
-        Elements rows = tocDocument.select(listSelector(source.toc.list, "目录列表选择器 toc.list"));
+        listSelector(source.toc.list, "目录列表选择器 toc.list");
+        Elements rows = source.toc.list.select(tocDocument);
         if (rows.isEmpty()) {
             throw new SourceRuleException("目录列表选择器没有匹配到任何条目（站点结构可能已变化）："
                     + source.toc.list.raw());
@@ -455,7 +457,21 @@ public final class SourceClient {
      * being stored as a chapter.
      */
     private String extractContent(BookSource source, Document document) throws SourceRuleException {
-        return extractContentText(listSelector(source.content.text, "正文选择器 content.text"), document);
+        return extractContentText(source.content.text, document);
+    }
+
+    /**
+     * Body extraction for a configured rule: native CSS rules behave exactly like
+     * {@link #extractContentText(String, Document)}, Legado default rules select the containers
+     * through the compiled chain and then share the same paragraph cleaning and limits.
+     */
+    static String extractContentText(BookSource.Rule rule, Document document) throws SourceRuleException {
+        String selector = listSelector(rule, "正文选择器 content.text");
+        if (rule.chain == null) return extractContentText(selector, document);
+        if (document == null) {
+            throw new SourceRuleException("正文选择器没有匹配到内容（站点结构可能已变化）：" + selector);
+        }
+        return extractMatchedText(rule.select(document), selector);
     }
 
     /**
@@ -484,6 +500,11 @@ public final class SourceClient {
         } catch (RuntimeException invalid) {
             throw new SourceRuleException("正文选择器不是有效的 CSS 选择器：" + selector);
         }
+        return extractMatchedText(matched, selector);
+    }
+
+    /** Shared body cleaning for native CSS and Legado default rules; {@code selector} is for messages only. */
+    private static String extractMatchedText(Elements matched, String selector) throws SourceRuleException {
         if (matched.isEmpty()) {
             throw new SourceRuleException("正文选择器没有匹配到内容（站点结构可能已变化）：" + selector);
         }

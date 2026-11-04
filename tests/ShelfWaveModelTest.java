@@ -33,6 +33,8 @@ public final class ShelfWaveModelTest {
         railMonotonic();
         originPull();
         edgeSlots();
+        selectionSuppression();
+        displacedClipRange();
         System.out.println("PASS: " + checks + " shelf wave checks");
     }
 
@@ -198,4 +200,52 @@ public final class ShelfWaveModelTest {
         check(model(6, 393, 851, 2f).edgeSlots() == 16, "edgeSlots does not depend on density");
         check(model(0, 393, 851, 1f).edgeSlots() == 16, "an empty shelf still reports its reach");
     }
+    private static void displacedClipRange() {
+        float w = 1080f, h = 1920f;
+        ShelfWaveModel m = model(400, w, h, 1f);
+        m.move(200f);
+        float tx = ShelfOrbit.offsetX(1f, 0f, w, h);
+        check(tx > 800f, "real orbit offset for one lane is " + tx);
+        int edge = Math.max(1, m.edgeSlots());
+        int settledFirst = m.firstCandidate(0f), settledLast = m.lastCandidate(w);
+        check(settledFirst == 200 - edge - 1, "settled first is the base reach");
+        check(settledLast == 200 + edge + 1, "settled last is the base reach");
+        float pitch = m.pitch();
+        // The slot just outside the old range sits at local x = w/2 - (200 - slot) * pitch.
+        int outside = settledFirst - 1;
+        float centreX = w * .5f - (200 - outside) * pitch;
+        // ShelfView clips a displaced cabin to local x [-tx, w - tx]; that book is inside it.
+        check(centreX >= -tx && centreX < 0f, "omitted book is in the exposed strip (x=" + centreX + ")");
+        check(m.firstCandidate(-tx) <= outside, "corrected range includes the omitted book");
+        int outsideRight = settledLast + 1;
+        float rightX = w * .5f + (outsideRight - 200) * pitch;
+        check(rightX > w && rightX <= w + tx, "right omitted book is in the exposed strip");
+        check(m.lastCandidate(w + tx) >= outsideRight, "corrected range includes the right book");
+        int cap = (int) Math.ceil(w * .5f / pitch);
+        check(settledFirst - m.firstCandidate(-tx) <= cap, "left growth is bounded by the cap");
+        check(m.lastCandidate(w + tx) - settledLast <= cap, "right growth is bounded by the cap");
+        check(m.firstCandidate(-10f * w) == m.firstCandidate(-tx) || m.firstCandidate(-10f * w) >= settledFirst - cap,
+                "unbounded clips stay capped");
+        check(m.firstCandidate(10f) == settledFirst && m.lastCandidate(w - 10f) == settledLast,
+                "an inset clip never shrinks below the base reach");
+        check(m.firstCandidate(Float.NaN) == settledFirst, "NaN clip falls back to the base reach");
+    }
+
+    private static void selectionSuppression() {
+        ShelfWaveModel model = model(12, 393, 851, 1f);
+        float[] out = new float[2];
+        for (int focus = 0; focus < 12; focus++) {
+            model.move(focus);
+            model.setSelectionLift(0f);
+            for (int book = 0; book < 12; book++) {
+                model.origin(book, out);
+                near(out[0], 0f, .001f, "moving group never pulls any book forward");
+                near(out[1], model.baseY(), .001f, "moving group leaves every book on its rail");
+            }
+            model.setSelectionLift(1f);
+            model.origin(focus, out);
+            check(out[1] < model.baseY(), "remembered book rises after group settles");
+        }
+    }
+
 }

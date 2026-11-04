@@ -147,6 +147,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity
         pagerView=ShelfPagerFactory.create(this,palette,pager,this,this);
         // The shelf pager (one Canvas shelf per group), then the Compose header row / info panel / group manager on top.
         shelfLayer=new FrameLayout(this);
+        shelfLayer.setBackgroundColor(palette.background);
         shelfLayer.addView(pagerView,new FrameLayout.LayoutParams(-1,-1));
         shelfLayer.addView(ShelfChromeFactory.chrome(this,palette,chrome,this),new FrameLayout.LayoutParams(-1,-1));
         shelfLayer.setVisibility(View.GONE);
@@ -370,6 +371,58 @@ public final class MainActivity extends androidx.activity.ComponentActivity
     @Override public void onFocus(long bookId) {
         focusedId=bookId;
         updateInfo();
+    }
+
+    private boolean demoBusy;
+
+    @Override public void onAddDemoShelves() { changeDemoShelves(false); }
+    @Override public void onClearDemoShelves() { changeDemoShelves(true); }
+
+    private void changeDemoShelves(boolean clear) {
+        BookStore source = store;
+        if (source == null || demoBusy) return;
+        demoBusy = true;
+        long previousBook = current == null ? -1L : current.id;
+        io.execute(() -> {
+            String message;
+            try {
+                if (clear) { message = DemoShelves.clear(this, source) ? "演示数据已清除" : "部分演示数据未能清除，请重试"; }
+                else {
+                    int count = DemoShelves.add(this, source);
+                    message = count > 0 ? "已添加 " + count + " 本演示书" : "已有演示数据，或演示分组名称已被使用";
+                }
+            } catch (RuntimeException failure) { message = "演示数据操作未完成，请重试"; }
+            Book replacement = null;
+            TxtBook replacementText = null;
+            if (clear) {
+                List<Book> remaining = source.list();
+                boolean missing = true;
+                for (Book book : remaining) if (book.id == previousBook) missing = false;
+                if (missing && !remaining.isEmpty()) {
+                    replacement = remaining.get(0);
+                    try {
+                        byte[] bytes = source.read(replacement);
+                        if (bytes != null) replacementText = TxtBook.parse(bytes, replacement.title);
+                    } catch (RuntimeException unreadable) { replacementText = null; }
+                }
+            }
+            Book fallback = replacement;
+            TxtBook fallbackText = replacementText;
+            String result = message;
+            runOnUiThread(() -> {
+                demoBusy = false;
+                if (isFinishing() || isDestroyed()) return;
+                reload(() -> {
+                    if (current != null && findBook(current.id) == null) {
+                        if (fallback != null && fallbackText != null) applyBook(fallback, fallbackText);
+                        else applyBook(null, new TxtBook("静读", "", "书架还是空的，导入一本书开始阅读。"));
+                    }
+                    focusedId = -1;
+                    refreshShelf();
+                    toast(result);
+                });
+            });
+        });
     }
 
     @Override public void onGroupSelected(long groupId) {
@@ -821,7 +874,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity
         shelfLayer.animate().alpha(1f).translationY(0).setDuration(300)
                 .setInterpolator(new android.view.animation.OvershootInterpolator(.55f)).start();
         scene.animate().alpha(0f).translationY(-dp(60)).scaleX(.985f).scaleY(.985f)
-                .setDuration(240).setInterpolator(ease).start();
+                .setDuration(240).setInterpolator(ease)
+                .withEndAction(() -> { if (shelfOpen) scene.setVisibility(View.INVISIBLE); }).start();
         navigation.animate().cancel();
         navigation.animate().alpha(0f).setDuration(160)
                 .withEndAction(()->navigation.setVisibility(View.INVISIBLE)).start();
@@ -832,6 +886,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity
     private void closeShelf() {
         if(!shelfOpen) return;
         shelfOpen=false;
+        scene.setVisibility(View.VISIBLE);
         pager.setInteractive(false); // no taps while the shelf is sliding away
         chrome.setManaging(false);
         shelfLayer.animate().alpha(0f).translationY(dp(160)).setDuration(190)

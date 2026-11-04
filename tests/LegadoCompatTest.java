@@ -169,7 +169,7 @@ public final class LegadoCompatTest {
         rejectField("search 标题 XPath", "ruleSearch.name", "//div[@class='a']/a/text()",
                 "ruleSearch.name", "XPath");
         rejectField("search 列表 JSONPath", "ruleSearch.bookList", "$.data[*]", "ruleSearch.bookList", "JSONPath");
-        rejectField("默认规则语法不猜测", "ruleSearch.name", "class.item@tag.a@text", "ruleSearch.name", "@css:");
+        rejectField("默认规则负数索引暂不支持", "ruleSearch.name", "class.item@tag.a.-1@text", "ruleSearch.name", "负数索引");
         rejectField("规则含 ## 正则", "ruleToc.chapterName", "@css:a@text##第|章", "ruleToc.chapterName", "##");
         rejectField("规则组合 &&", "ruleToc.chapterName", "@css:a@text&&@css:b@text", "ruleToc.chapterName", "&&");
         rejectField("规则内 {{}} 表达式", "ruleToc.chapterUrl", "@css:a@{{key}}", "ruleToc.chapterUrl", "JavaScript");

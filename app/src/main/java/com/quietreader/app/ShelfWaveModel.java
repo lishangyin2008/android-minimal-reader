@@ -53,6 +53,9 @@ final class ShelfWaveModel {
     private float viewportWidthDp;
     /** Continuous focus lane (ref: _WavePose.logicalFocus). */
     private float logicalFocus;
+    private float selectionLift = 1f;
+
+    void setSelectionLift(float value) { selectionLift = Math.max(0f, Math.min(1f, value)); }
 
     /** Records the viewport and the px-per-dp factor used by every dp constant below. */
     void configure(int count, float widthPx, float heightPx, float densityPx) {
@@ -131,7 +134,7 @@ final class ShelfWaveModel {
         float distance = Math.abs(index - focus());
         if (distance >= WEIGHT_RADIUS) return 0f;
         float value = (float) Math.cos(distance / WEIGHT_RADIUS * Math.PI / 2);
-        return value * value;
+        return value * value * selectionLift;
     }
 
     /**
@@ -143,6 +146,27 @@ final class ShelfWaveModel {
         if (p <= 0) return 0;
         float reach = viewportWidth * .5f + footprint() + pullDistance() * DEPTH_X;
         return (int) Math.ceil(reach / p) + 2;
+    }
+
+    /** Extra slots needed on one side for {@code exposedPx} of clip beyond the viewport, capped. */
+    int overhangSlots(float exposedPx) {
+        float p = pitch();
+        if (!(p > 0f) || !(exposedPx > 0f)) return 0;
+        float capped = Math.min(exposedPx, ShelfOrbit.candidateOverhang(viewportWidth));
+        return (int) Math.ceil(capped / p);
+    }
+
+    /** First mounted slot for a clip whose local left edge is {@code clipLeft}. */
+    int firstCandidate(float clipLeft) {
+        int edge = Math.max(1, edgeSlots());
+        return Math.max(0, (int) Math.floor(focus()) - edge - 1 - overhangSlots(-clipLeft));
+    }
+
+    /** Last mounted slot for a clip whose local right edge is {@code clipRight}. */
+    int lastCandidate(float clipRight) {
+        int edge = Math.max(1, edgeSlots());
+        return Math.min(Math.max(0, count) - 1,
+                (int) Math.ceil(focus()) + edge + 1 + overhangSlots(clipRight - viewportWidth));
     }
 
     /**

@@ -5,7 +5,6 @@ import android.graphics.RectF
 import android.view.View
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -22,13 +21,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
@@ -90,13 +87,23 @@ internal class ShelfPagerState {
     private val selectedGroupState = mutableLongStateOf(0L)
     private val interactiveState = mutableStateOf(true)
     private val focusRequestState = mutableStateOf<FocusRequest?>(null)
-    private val views = HashMap<Long, ShelfView>()
+    private val views = HashMap<Long, MutableSet<ShelfView>>()
+    private fun primary(groupId: Long): ShelfView? =
+        views[groupId]?.firstOrNull { it.isEnabled } ?: views[groupId]?.firstOrNull()
     /** Each page keeps its own centred book, also while the page is not composed. */
     private val focusByGroup = HashMap<Long, Long>()
     private var pendingFocus = -1L
     var chrome: ShelfChromeState? by mutableStateOf(null)
     private var motionState by mutableStateOf(false)
     val moving: Boolean get() = motionState
+    var selectionLift by mutableFloatStateOf(1f)
+        private set
+    internal fun updateLift(value: Float) {
+        selectionLift = value
+        views.values.flatten().forEach { view ->
+            view.setSelectionLift(if ((view.tag as? PageBinding)?.liftEligible == true) value else 0f)
+        }
+    }
     internal fun updateMotion(moving: Boolean, candidateId: Long) {
         motionState = moving
         chrome?.moving = moving
@@ -129,7 +136,7 @@ internal class ShelfPagerState {
 
     /** Book centred on that group's shelf, or -1 when the group is empty or unknown. */
     fun getFocusedBookId(groupId: Long): Long {
-        val live = views[groupId]?.focusedBookId() ?: -1L
+        val live = primary(groupId)?.focusedBookId() ?: -1L
         if (live >= 0L) return live
         return focusByGroup[groupId] ?: -1L
     }
@@ -137,12 +144,12 @@ internal class ShelfPagerState {
     /** Spine rectangle of a book in this host's coordinates; valid once its page has settled. */
     fun spineBounds(bookId: Long): RectF? {
         val owner = groups.firstOrNull { page -> page.books.any { it.id == bookId } } ?: return null
-        return views[owner.id]?.spineBounds(bookId)
+        return primary(owner.id)?.spineBounds(bookId)
     }
 
     /** Call when the shelf becomes visible again; stops stale flings on every page. */
     fun onShown() {
-        views.values.forEach { it.onShown() }
+        views.values.flatten().forEach { it.onShown() }
     }
 
     private fun assignFocus(bookId: Long): Boolean {
@@ -155,9 +162,16 @@ internal class ShelfPagerState {
     internal fun isFreshRequest(seen: Any?): Boolean = focusRequestState.value !== seen
     internal fun requestedBook(): Long = focusRequestState.value?.bookId ?: -1L
     internal fun rememberedFocus(groupId: Long): Long = focusByGroup[groupId] ?: -1L
-    internal fun rememberFocus(groupId: Long, bookId: Long) { focusByGroup[groupId] = bookId }
-    internal fun register(groupId: Long, view: ShelfView) { views[groupId] = view }
-    internal fun unregister(groupId: Long, view: ShelfView) { if (views[groupId] === view) views.remove(groupId) }
+    internal fun rememberFocus(groupId: Long, bookId: Long) {
+        focusByGroup[groupId] = bookId
+        primary(groupId)?.context?.getSharedPreferences("shelf_focus", Context.MODE_PRIVATE)?.edit()
+            ?.putLong("group_$groupId", bookId)?.apply()
+    }
+    internal fun register(groupId: Long, view: ShelfView) { views.getOrPut(groupId) { LinkedHashSet() }.add(view) }
+    internal fun unregister(groupId: Long, view: ShelfView) {
+        views[groupId]?.remove(view)
+        if (views[groupId]?.isEmpty() == true) views.remove(groupId)
+    }
 }
 
 internal object ShelfPagerFactory {
@@ -187,17 +201,22 @@ private class PageListener(
     private val state: ShelfPagerState,
     private val delegate: ShelfView.Listener,
 ) : ShelfView.Listener {
-    private fun live() = state.interactive && !state.moving && groupId == state.selectedGroupId
+    var view: ShelfView? = null
+    private fun live() = view?.isEnabled == true && state.interactive && !state.moving && groupId == state.selectedGroupId
     override fun onOpen(bookId: Long) { if (live()) delegate.onOpen(bookId) }
     override fun onClose() { if (live()) delegate.onClose() }
     override fun onFocus(bookId: Long) {
-        state.rememberFocus(groupId, bookId)
-        if (live()) delegate.onFocus(bookId)
+        if (live()) {
+            state.rememberFocus(groupId, bookId)
+            delegate.onFocus(bookId)
+        }
     }
 }
 
 /** What was last pushed into one ShelfView, so unchanged data is never pushed twice. */
 private class PageBinding {
+    var liftEligible = false
+    var wasLive = false
     var books: List<Book>? = null
     var hint: String? = null
     var request: Any? = null
@@ -207,6 +226,9 @@ private class PageBinding {
 private class WheelControl(initial: Float) {
     var position by mutableFloatStateOf(initial)
     var held by mutableStateOf(false)
+    var pendingDelta = 0f
+    var replayRemaining = 0f
+    var ready = false
     val spread = Animatable(1f)
     var motion: Job? = null
     var gather: Job? = null
@@ -240,11 +262,34 @@ private fun ShelfPagerHost(
         control.motion?.cancel()
         control.gather?.cancel()
         control.held = true
+        control.ready = false
+        control.pendingDelta = 0f
+        control.replayRemaining = 0f
         publish()
-        control.gather = scope.launch { control.spread.animateTo(0f, tween(160)) }
+        control.gather = scope.launch {
+            val lower = Animatable(state.selectionLift)
+            lower.animateTo(0f, tween(160)) { state.updateLift(value) }
+            // Replay the distance accumulated while lowering; do not jump to the finger.
+            val queued = control.pendingDelta
+            control.replayRemaining = queued
+            control.pendingDelta = 0f
+            control.ready = true
+            kotlinx.coroutines.coroutineScope {
+                launch { control.spread.animateTo(0f, tween(220)) }
+                val replay = Animatable(0f)
+                var previous = 0f
+                replay.animateTo(queued, tween(140)) {
+                    control.position += value - previous
+                    previous = value
+                    control.replayRemaining = queued - value
+                    publish()
+                }
+            }
+        }
     }
     fun drag(delta: Float) {
         if (!control.held || !delta.isFinite()) return
+        if (!control.ready) { control.pendingDelta += delta.coerceIn(-.8f, .8f); return }
         control.position += delta.coerceIn(-.8f, .8f)
         publish()
     }
@@ -256,9 +301,14 @@ private fun ShelfPagerHost(
         if (currentPages.isEmpty()) { state.updateMotion(false, selectedId); return }
         state.updateMotion(true, currentPages[ShelfOrbit.wrap(target, currentPages.size)].id)
         control.motion = scope.launch {
-            control.spread.animateTo(0f, tween(90))
+            val lower = Animatable(state.selectionLift)
+            lower.animateTo(0f, tween(160)) { state.updateLift(value) }
+            // Pending input is already included in target; the snap interpolates it smoothly.
+            control.pendingDelta = 0f
+            control.replayRemaining = 0f
+            control.spread.animateTo(0f, tween(160))
             val travel = Animatable(control.position)
-            travel.animateTo(target.toFloat(), spring(dampingRatio = .88f, stiffness = 340f), initialVelocity = velocity) {
+            travel.animateTo(target.toFloat(), spring(dampingRatio = 1f, stiffness = 380f), initialVelocity = velocity) {
                 control.position = value
                 publish()
             }
@@ -269,12 +319,15 @@ private fun ShelfPagerHost(
             // Rebase only when invisible neighbours have scattered; unlimited cycles cannot accumulate drift.
             control.position = ShelfOrbit.wrap(target, currentPages.size).toFloat()
             control.lastTick = control.position.roundToInt()
-            state.updateMotion(false, landed.id)
             // A reload/accessibility selection made during motion takes precedence over this landing.
             if (notify && state.selectedGroupId == expectedSelection && landed.id != state.selectedGroupId) {
+                control.hostSelection = landed.id
                 currentListener.onGroupSelected(landed.id)
             }
             if (landed.id == state.selectedGroupId) {
+                val raise = Animatable(0f)
+                raise.animateTo(1f, tween(220)) { state.updateLift(value) }
+                state.updateMotion(false, landed.id)
                 val focused = state.getFocusedBookId(landed.id)
                 if (focused >= 0L) listener.onFocus(focused)
             }
@@ -282,7 +335,7 @@ private fun ShelfPagerHost(
     }
     fun finish(velocity: Float) {
         if (!control.held) return
-        settle(ShelfOrbit.snap(control.position, velocity, currentPages.size), velocity = velocity)
+        settle(ShelfOrbit.snap(control.position + control.pendingDelta + control.replayRemaining, velocity, currentPages.size), velocity = velocity)
     }
     val lastIds = remember { arrayOfNulls<List<Long>>(1) }
     LaunchedEffect(ids, selectedId, state.moving) {
@@ -294,6 +347,7 @@ private fun ShelfPagerHost(
             control.motion?.cancel(); control.gather?.cancel()
             control.held = false; control.position = target.toFloat()
             control.spread.snapTo(1f)
+            state.updateLift(1f)
             state.updateMotion(false, selectedId)
         } else if ((external && state.moving) ||
             (!state.moving && ShelfOrbit.wrap(control.position.roundToInt(), pages.size) != target)) {
@@ -305,12 +359,14 @@ private fun ShelfPagerHost(
             control.motion?.cancel(); control.gather?.cancel(); control.held = false
             control.position = ids.indexOf(state.selectedGroupId).coerceAtLeast(0).toFloat()
             control.spread.snapTo(1f)
+            state.updateLift(1f)
             state.updateMotion(false, state.selectedGroupId)
         }
     }
     DisposableEffect(state) {
         onDispose {
             control.motion?.cancel(); control.gather?.cancel()
+            state.updateLift(1f)
             state.updateMotion(false, state.selectedGroupId)
         }
     }
@@ -320,27 +376,26 @@ private fun ShelfPagerHost(
         val h = constraints.maxHeight.toFloat()
         val topPx = with(density) { ShelfLayout.topReserve().roundToPx() }
         val bottomPx = with(density) { ShelfLayout.bottomReserve(maxHeight).roundToPx() }
-        val visible = pages.mapIndexed { index, page ->
-            Triple(page, ShelfOrbit.nearest(control.position, index, pages.size) - control.position, index)
-        }.sortedBy { abs(it.second) }.take(3).sortedByDescending { abs(it.second) }
+        // Stable logical cabins continue to the viewport edge. Repeated cyclic lanes are
+        // composed only where their full source rectangle can intersect the screen.
+        val centre = floor(control.position).toInt()
+        val visible = if (pages.isEmpty()) emptyList() else (centre - 4..centre + 4).map { lane ->
+            Triple(pages[ShelfOrbit.wrap(lane, pages.size)], lane - control.position, lane)
+        }.sortedByDescending { abs(it.second) }
         Box(Modifier.fillMaxSize().drawWithContent {
             clipRect(top = topPx.toFloat()) { this@drawWithContent.drawContent() }
         }) {
-            visible.forEach { (page, relative, _) ->
-                key(page.id) {
-                    val distance = abs(relative)
-                    val opacity = if (pages.size == 2) (1f - distance * .96f).coerceIn(0f, 1f)
-                        else (1f - distance * .23f).coerceIn(.3f, 1f)
-                    val scale = (1f - distance * .1f).coerceIn(.78f, 1f)
+            visible.forEach { (page, relative, lane) ->
+                val tx = ShelfOrbit.offsetX(relative, control.spread.value, w, h)
+                val ty = ShelfOrbit.offsetY(relative, control.spread.value, w, h)
+                if ((pages.size > 1 || lane == centre) &&
+                    ShelfOrbit.sceneMayShow(tx, ty, w, h, topPx.toFloat())) key(lane) {
                     ShelfPageView(
                         page, palette, state, listener, topPx, bottomPx,
-                        Modifier.fillMaxSize().graphicsLayer {
-                            translationX = ShelfOrbit.offsetX(relative, control.spread.value, w, h)
-                            translationY = ShelfOrbit.offsetY(relative, control.spread.value, w, h)
-                            scaleX = scale; scaleY = scale
-                            transformOrigin = TransformOrigin(.46f, .46f)
-                            alpha = opacity
-                        },
+                        abs(relative) < .01f, tx, ty,
+                        // Fixed full-screen native view: the orbit offset moves the drawn content
+                        // inside it, so the view's own bounds never cut a moving cabin.
+                        Modifier.fillMaxSize(),
                     )
                 }
             }
@@ -363,9 +418,10 @@ private fun ShelfPagerHost(
                 modifier = Modifier.padding(start = 22.dp, top = ShelfLayout.topReserve() + 4.dp, end = 24.dp))
         }
         if (pages.size > 1) {
-            WheelDial(colors, control.position, control.held, pages.size,
+            GroupRail(colors, control.position, control.held, pages.size,
                 state.interactive && state.chrome?.managing != true, ::begin, ::drag, ::finish,
                 { step -> settle(control.position.roundToInt() + step) },
+                { index -> settle(ShelfOrbit.nearest(control.position, index, pages.size).roundToInt()) },
                 Modifier.align(Alignment.CenterEnd))
         }
     }
@@ -405,30 +461,46 @@ private fun ShelfHeader(colors: QuietColors, moving: Boolean) {
 
 @Composable
 private fun ShelfPageView(page: ShelfPage, palette: Palette, state: ShelfPagerState,
-    listener: ShelfView.Listener, topPx: Int, bottomPx: Int, modifier: Modifier) {
+    listener: ShelfView.Listener, topPx: Int, bottomPx: Int, centred: Boolean, tx: Float, ty: Float,
+    modifier: Modifier) {
     AndroidView(factory = { context ->
-        ShelfView(context, palette, PageListener(page.id, state, listener)).also { view ->
+        val pageListener = PageListener(page.id, state, listener)
+        ShelfView(context, palette, pageListener).also { view ->
+            pageListener.view = view
             view.setCabinPresentation(true)
             view.tag = PageBinding().apply { request = state.focusRequestId() }
             state.register(page.id, view)
         }
     }, modifier = modifier, onRelease = { view ->
         val focused = view.focusedBookId()
-        if (focused >= 0L) state.rememberFocus(page.id, focused)
+        if (focused >= 0L && (view.tag as PageBinding).wasLive) {
+            state.rememberFocus(page.id, focused)
+            view.context.getSharedPreferences("shelf_focus", Context.MODE_PRIVATE).edit()
+                .putLong("group_${page.id}", focused).apply()
+        }
         state.unregister(page.id, view)
     }, update = { view ->
         val binding = view.tag as PageBinding
+        binding.liftEligible = page.id == state.selectedGroupId && centred
+        view.setSelectionLift(if (binding.liftEligible) state.selectionLift else 0f)
         view.setContentInsets(topPx, bottomPx)
+        view.setCabinOffset(tx, ty)
         val hint = if (page.id == ShelfGroup.UNGROUPED_ID) "书架还是空的 · 点 + 导入" else "「${page.name}」还没有书"
         if (binding.hint != hint) { binding.hint = hint; view.setEmptyHint(hint) }
         if (binding.books != page.books) {
             binding.books = page.books
-            view.setBooks(page.books, state.rememberedFocus(page.id))
+            val prefs = view.context.getSharedPreferences("shelf_focus", Context.MODE_PRIVATE)
+            val remembered = state.rememberedFocus(page.id).takeIf { it >= 0L }
+                ?: prefs.getLong("group_${page.id}", -1L)
+            val focus = remembered.takeIf { id -> page.books.any { it.id == id } }
+                ?: page.books.maxByOrNull { it.lastReadAt }?.id ?: -1L
+            view.setBooks(page.books, focus)
         }
         if (state.isFreshRequest(binding.request)) {
             binding.request = state.focusRequestId(); view.focusBook(state.requestedBook())
         }
-        val live = page.id == state.selectedGroupId && !state.moving && state.interactive
+        val live = page.id == state.selectedGroupId && centred && !state.moving && state.interactive
+        if (live) binding.wasLive = true
         view.isEnabled = live
         view.importantForAccessibility = if (live) View.IMPORTANT_FOR_ACCESSIBILITY_YES
             else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -449,27 +521,27 @@ private fun Modifier.wheelDrag(enabled: Boolean, start: () -> Unit, drag: (Float
 }
 
 @Composable
-private fun WheelDial(colors: QuietColors, position: Float, held: Boolean, count: Int, enabled: Boolean,
+private fun GroupRail(colors: QuietColors, position: Float, held: Boolean, count: Int, enabled: Boolean,
     start: () -> Unit, drag: (Float) -> Unit, finish: (Float) -> Unit,
-    step: (Int) -> Unit, modifier: Modifier) {
-    val enlargement by animateFloatAsState(if (held) 1.10f else 1f, tween(140), label = "dialHold")
+    step: (Int) -> Unit, pick: (Int) -> Unit, modifier: Modifier) {
     val currentStart by rememberUpdatedState(start)
     val currentDrag by rememberUpdatedState(drag)
     val currentFinish by rememberUpdatedState(finish)
-    val height = if (LocalConfiguration.current.screenHeightDp < 520) 124.dp else 166.dp
-    Canvas(modifier.width(height / 2 + 8.dp).height(height)
-        .graphicsLayer { scaleX = enlargement; scaleY = enlargement; transformOrigin = TransformOrigin(1f, .5f) }
+    val currentPick by rememberUpdatedState(pick)
+    val currentCount by rememberUpdatedState(count)
+    val height = if (LocalConfiguration.current.screenHeightDp < 520) 112.dp else 208.dp
+    Canvas(modifier.padding(end = 4.dp).width(34.dp).height(height)
         .semantics {
-            contentDescription = "分组转盘，第 ${ShelfOrbit.wrap(position.roundToInt(), count) + 1} 组，共 $count 组"
+            contentDescription = "分组滑条，第 ${ShelfOrbit.wrap(position.roundToInt(), count) + 1} 组，共 $count 组"
             customActions = listOf(CustomAccessibilityAction("上一组") { if (enabled) step(-1); enabled },
                 CustomAccessibilityAction("下一组") { if (enabled) step(1); enabled })
         }.pointerInput(enabled) {
             if (!enabled) return@pointerInput
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
-                val center = Offset(size.width.toFloat(), size.height / 2f)
-                fun angle(p: Offset) = atan2(p.y - center.y, p.x - center.x)
-                var previous = angle(down.position)
+                val unit = (size.height / count.coerceAtMost(7).toFloat()).coerceAtLeast(28.dp.toPx())
+                var previousY = down.position.y
+                var moved = false
                 var velocity = 0f
                 var released = false
                 var previousTime = down.uptimeMillis
@@ -479,43 +551,42 @@ private fun WheelDial(colors: QuietColors, position: Float, held: Boolean, count
                         val event = awaitPointerEvent()
                         val change = event.changes.firstOrNull { it.id == down.id } ?: break
                         if (!change.pressed) {
+                            if (!moved) {
+                                val fraction = ((change.position.y - 14.dp.toPx()) /
+                                    (size.height - 28.dp.toPx())).coerceIn(0f, 1f)
+                                currentPick((fraction * (currentCount - 1)).roundToInt())
+                            }
                             released = true
                             if (change.uptimeMillis - previousTime > 100L) velocity = 0f
                             break
                         }
                         if (event.changes.count { it.pressed } > 1) break
-                        val next = angle(change.position)
-                        var delta = next - previous
-                        while (delta > PI) delta -= (2 * PI).toFloat()
-                        while (delta < -PI) delta += (2 * PI).toFloat()
-                        val laneDelta = -delta / .23f
+                        if (abs(change.position.y - down.position.y) > viewConfiguration.touchSlop) moved = true
+                        val delta = (change.position.y - previousY) / unit
                         val dt = (change.uptimeMillis - previousTime).coerceAtLeast(1L) / 1000f
-                        velocity = velocity * .45f + (laneDelta / dt).coerceIn(-18f, 18f) * .55f
-                        currentDrag(laneDelta)
-                        previous = next; previousTime = change.uptimeMillis
+                        velocity = velocity * .45f + (delta / dt).coerceIn(-12f, 12f) * .55f
+                        currentDrag(delta)
+                        previousY = change.position.y; previousTime = change.uptimeMillis
                         change.consume()
                     } while (true)
                 } finally { currentFinish(if (released) velocity else 0f) }
             }
         }) {
-        val center = Offset(size.width + 1.dp.toPx(), size.height / 2)
-        val radius = size.height / 2 - 3.dp.toPx()
-        drawCircle(colors.paper.copy(alpha = .97f), radius, center)
-        drawArc(colors.hairline, 90f, 180f, false,
-            topLeft = Offset(center.x - radius, center.y - radius), size = Size(radius * 2, radius * 2),
-            style = Stroke(1.dp.toPx()))
-        val fraction = position - floor(position)
-        for (tick in -8..8) {
-            val angle = PI.toFloat() + (tick - fraction) * .23f
-            if (angle < PI / 2 || angle > PI * 1.5) continue
-            val strong = abs(tick - fraction) < .36f
-            val inner = radius - if (strong) 17.dp.toPx() else 11.dp.toPx()
-            val outer = radius - 5.dp.toPx()
-            val direction = Offset(cos(angle), sin(angle))
-            drawLine(if (strong) colors.accent else colors.muted.copy(alpha = .5f),
-                center + direction * inner, center + direction * outer,
-                strokeWidth = if (strong) 2.8.dp.toPx() else 1.3.dp.toPx(), cap = StrokeCap.Round)
+        val x = size.width / 2f
+        val top = 14.dp.toPx()
+        val bottom = size.height - top
+        drawRoundRect(colors.paper, Offset(x - 10.dp.toPx(), 0f), Size(20.dp.toPx(), size.height),
+            CornerRadius(10.dp.toPx()))
+        drawLine(colors.hairline, Offset(x, top), Offset(x, bottom), 2.dp.toPx(), StrokeCap.Round)
+        val slots = count.coerceAtMost(15)
+        for (i in 0 until slots) {
+            val y = top + (bottom - top) * i / (slots - 1).coerceAtLeast(1)
+            drawLine(colors.muted.copy(alpha = .5f), Offset(x - 4.dp.toPx(), y),
+                Offset(x + 4.dp.toPx(), y), 1.dp.toPx(), StrokeCap.Round)
         }
-        drawCircle(colors.accent, 3.dp.toPx(), Offset(center.x - radius + 24.dp.toPx(), center.y))
+        val wrapped = (((position % count) + count) % count).coerceIn(0f, (count - 1).toFloat())
+        val y = top + (bottom - top) * wrapped / (count - 1).coerceAtLeast(1)
+        drawRoundRect(colors.accent, Offset(x - (if (held) 7 else 6).dp.toPx(), y - 5.dp.toPx()),
+            Size((if (held) 14 else 12).dp.toPx(), 10.dp.toPx()), CornerRadius(5.dp.toPx()))
     }
 }

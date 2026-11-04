@@ -35,8 +35,8 @@ android {
         applicationId 'com.quietreader.app'
         minSdk 33
         targetSdk 35
-        versionCode 16
-        versionName '1.0.0-beta02'
+        versionCode 18
+        versionName '1.0.0-beta04'
     }
     buildTypes {
         release {

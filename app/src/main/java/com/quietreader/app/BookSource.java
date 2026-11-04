@@ -14,6 +14,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Element;
+import org.jsoup.select.Elements;
 
 /**
  * One user-supplied HTML book source: where to search, which CSS selectors describe a search hit,
@@ -222,10 +223,23 @@ public final class BookSource {
         }
         Rule contentRule = Rule.of(required(firstNonNull(string(contentJson, "text"),
                 string(contentJson, "selector")), "正文选择器 content.text"), "正文选择器 content.text");
+        if (contentRule.chain != null && !(contentRule.chain.terminal() == null
+                || contentRule.chain.terminal().equals("text"))) {
+            throw new SourceRuleException("正文选择器 content.text 的 Legado 规则只能以 text 结尾或不写结尾");
+        }
         if (!contentRule.attr.isEmpty()) {
             throw new SourceRuleException("正文选择器 content.text 不支持 @属性 后缀，只填写 CSS 选择器");
         }
         ContentRules content = new ContentRules(contentRule);
+        requireElements(search.list, "搜索列表选择器 search.list");
+        requireElements(toc.list, "目录列表选择器 toc.list");
+        requireValue(search.title, "搜索标题选择器 search.title");
+        requireValue(search.author, "搜索作者选择器 search.author");
+        requireValue(search.detailUrl, "搜索详情链接选择器 search.detailUrl");
+        requireValue(search.cover, "搜索封面选择器 search.cover");
+        requireValue(detail.tocUrl, "详情页目录链接选择器 detail.tocUrl");
+        requireValue(toc.title, "目录标题选择器 toc.title");
+        requireValue(toc.url, "目录链接选择器 toc.url");
 
         String rawId = string(json, "id");
         String id;
@@ -382,6 +396,20 @@ public final class BookSource {
         }
     }
 
+    /** A list rule written in Legado default syntax must select elements, not end in text / attribute. */
+    private static void requireElements(Rule rule, String fieldLabel) throws SourceRuleException {
+        if (rule.chain != null && rule.chain.hasTerminal()) {
+            throw new SourceRuleException(fieldLabel + "是列表规则，不能以 text 或属性结尾：" + rule.raw());
+        }
+    }
+
+    /** A value rule written in Legado default syntax must end in an explicit text / attribute. */
+    private static void requireValue(Rule rule, String fieldLabel) throws SourceRuleException {
+        if (rule.chain != null && !rule.chain.hasTerminal()) {
+            throw new SourceRuleException(fieldLabel + "需要以 text、href、src 或属性名结尾：" + rule.raw());
+        }
+    }
+
     /** A link rule: absent or empty means "the href of the matched element itself". */
     private static Rule linkRule(String raw, String fieldLabel) throws SourceRuleException {
         if (raw == null || raw.isEmpty()) return Rule.of("@href", fieldLabel);
@@ -497,16 +525,40 @@ public final class BookSource {
      * string instead of throwing, so optional fields stay optional.
      */
     public static final class Rule {
-        private static final Rule NONE = new Rule(null, "");
+        private static final Rule NONE = new Rule(null, "", null);
 
         /** CSS selector; "" means "the element itself", null when the rule is not configured. */
         public final String selector;
         /** Normalised attribute name; "" means text. */
         public final String attr;
+        /**
+         * Compiled Legado default rule ({@code legado:class.x@tag.a.0@href}), or null for a native
+         * CSS rule. For such a rule {@link #selector} holds the canonical text and {@link #attr} the
+         * terminal ("" for text or for an element-only rule).
+         */
+        final LegadoDefaultRule chain;
 
-        private Rule(String selector, String attr) {
+        private Rule(String selector, String attr, LegadoDefaultRule chain) {
             this.selector = selector;
             this.attr = attr == null ? "" : attr;
+            this.chain = chain;
+        }
+
+        /** True for a Legado default rule that ends in a value (text / attribute). */
+        boolean isChainValue() {
+            return chain != null && chain.hasTerminal();
+        }
+
+        /** True for a Legado default rule that selects elements only. */
+        boolean isChainElements() {
+            return chain != null && !chain.hasTerminal();
+        }
+
+        /** Elements matched inside {@code context}: CSS select for native rules, the chain for Legado ones. */
+        public Elements select(Element context) {
+            if (context == null || selector == null) return new Elements();
+            if (chain != null) return chain.elements(context);
+            return context.select(selector);
         }
 
         public static Rule none() {
@@ -521,6 +573,20 @@ public final class BookSource {
         public static Rule of(String raw, String fieldLabel) throws SourceRuleException {
             if (raw == null) return NONE;
             String text = raw.trim();
+            if (LegadoDefaultRule.isPersisted(text)) {
+                if (text.length() > MAX_SELECTOR_CHARS) {
+                    throw new SourceRuleException(fieldLabel + "过长（最多 " + MAX_SELECTOR_CHARS + " 字符）");
+                }
+                LegadoDefaultRule compiled;
+                try {
+                    compiled = LegadoDefaultRule.parse(text);
+                } catch (SourceRuleException invalid) {
+                    throw new SourceRuleException(fieldLabel + "：" + invalid.getMessage());
+                }
+                String terminal = compiled.terminal();
+                return new Rule(compiled.canonical(), terminal == null || terminal.equals("text") ? "" : terminal,
+                        compiled);
+            }
             String selector = text;
             String attr = "";
             if (!text.isEmpty()) {
@@ -538,7 +604,7 @@ public final class BookSource {
             }
             if (!selector.isEmpty()) validateSelector(selector, fieldLabel);
             if (attr.equalsIgnoreCase("text")) attr = "";
-            return new Rule(selector, attr);
+            return new Rule(selector, attr, null);
         }
 
         public boolean isConfigured() {
@@ -548,12 +614,17 @@ public final class BookSource {
         /** Raw rule text as the user wrote it, or null when the rule is not configured. */
         public String raw() {
             if (selector == null) return null;
+            if (chain != null) return selector;
             return attr.isEmpty() ? selector : selector + "@" + attr;
         }
 
         /** First matching element inside {@code context}, or null when nothing matches. */
         public Element first(Element context) {
             if (context == null || selector == null) return null;
+            if (chain != null) {
+                Elements found = chain.elements(context);
+                return found.isEmpty() ? null : found.get(0);
+            }
             if (selector.isEmpty()) return context;
             return context.selectFirst(selector);
         }
@@ -563,6 +634,7 @@ public final class BookSource {
          * Returns "" — never null — when the rule is unconfigured or nothing matches.
          */
         public String apply(Element context, String pageUrl) {
+            if (chain != null) return applyChain(context, pageUrl);
             Element target = first(context);
             if (target == null) return "";
             String mode = attr;
@@ -579,6 +651,21 @@ public final class BookSource {
                 cleaned = resolveUrl(pageUrl, cleaned);
             }
             return cleaned;
+        }
+
+        /** First non-empty value of the chain; same cleaning and URL resolution as native rules. */
+        private String applyChain(Element context, String pageUrl) {
+            if (context == null) return "";
+            String terminal = chain.terminal();
+            for (String value : chain.values(context)) {
+                String cleaned = cleanText(value);
+                if (cleaned.isEmpty()) continue;
+                if (terminal != null && URL_ATTR.matcher(terminal).matches()) {
+                    cleaned = resolveUrl(pageUrl, cleaned);
+                }
+                return cleaned;
+            }
+            return "";
         }
 
         private static void validateSelector(String selector, String fieldLabel) throws SourceRuleException {
