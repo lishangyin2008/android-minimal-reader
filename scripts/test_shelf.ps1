@@ -13,6 +13,7 @@ try {
         "$app\ShelfGridModel.java",
         "$app\ShelfOrbit.java",
         'tests\ShelfOrbitTest.java',
+        'tests\ShelfGroupTabsTest.java',
         'tests\ShelfGridModelTest.java',
         'tests\ShelfCoreTest.java',
         'tests\ShelfWaveModelTest.java',
@@ -30,4 +31,6 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Shelf grid tests failed' }
     & (Join-Path $javaRoot 'bin\java.exe') -cp '.tools\shelf-tests' ShelfOrbitTest
     if ($LASTEXITCODE -ne 0) { throw 'Shelf orbit tests failed' }
+    & (Join-Path $javaRoot 'bin\java.exe') -cp '.tools\shelf-tests' ShelfGroupTabsTest
+    if ($LASTEXITCODE -ne 0) { throw 'Shelf group tab tests failed' }
 } finally { Pop-Location }

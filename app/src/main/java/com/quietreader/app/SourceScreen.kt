@@ -162,6 +162,7 @@ object SourceUi {
         val host = SourceHostView(activity)
         val controller = SourceController(activity.applicationContext, dark, onClose, listener)
         host.controller = controller
+        controller.bindLoginPresenter { source -> host.showSourceLogin(source, controller.dark) }
         val compose = ComposeView(activity)
         compose.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool)
         compose.setContent { SourceRoot(controller) }
@@ -179,8 +180,9 @@ object SourceUi {
     /** Call from the activity's back handling. True = consumed (a sub page was popped); false = nothing to pop, you decide. */
     @JvmStatic
     fun handleBack(view: View?): Boolean {
-        val controller = (view as? SourceHostView)?.controller ?: return false
-        return controller.back()
+        val host = view as? SourceHostView ?: return false
+        if (host.handleBack()) return true
+        return host.controller?.back() ?: false
     }
 
     /** Feed JSON text (from a picked file) into the import flow. Main thread; the work runs in the background. */
@@ -198,7 +200,9 @@ object SourceUi {
     /** Stop all work of this screen now (also happens on detach). */
     @JvmStatic
     fun close(view: View?) {
-        (view as? SourceHostView)?.controller?.close()
+        val host = view as? SourceHostView ?: return
+        host.dismissSourceLogin(notify = false)
+        host.controller?.close()
     }
 
     /** BACKGROUND thread. Forget the source link of a deleted local book. */
@@ -229,6 +233,45 @@ object SourceUi {
 
 internal class SourceHostView(context: Context) : FrameLayout(context) {
     var controller: SourceController? = null
+    private var loginView: SourceLoginView? = null
+
+    fun showSourceLogin(source: BookSource, dark: Boolean) {
+        val target = resolveSourceLoginTarget(source)
+        dismissSourceLogin(notify = false)
+        lateinit var view: SourceLoginView
+        view = SourceLoginView(
+            context = context,
+            sourceName = source.name,
+            target = target,
+            dark = dark,
+            onClose = { dismissSourceLogin(view, notify = true) },
+        )
+        loginView = view
+        addView(view, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+    }
+
+    fun handleBack(): Boolean {
+        val login = loginView ?: return false
+        return login.handleBack()
+    }
+
+    fun dismissSourceLogin(notify: Boolean) {
+        val view = loginView ?: return
+        dismissSourceLogin(view, notify)
+    }
+
+    private fun dismissSourceLogin(view: SourceLoginView, notify: Boolean) {
+        if (loginView !== view) return
+        loginView = null
+        removeView(view)
+        view.destroyLoginView()
+        if (notify) controller?.onLoginClosed()
+    }
+
+    override fun onDetachedFromWindow() {
+        dismissSourceLogin(notify = false)
+        super.onDetachedFromWindow()
+    }
 }
 
 private class FallbackOwner : LifecycleOwner, SavedStateRegistryOwner {
@@ -386,11 +429,46 @@ internal class SourceController(
     var statuses by mutableStateOf<List<SrcStatus>>(emptyList())
     var results by mutableStateOf<List<SearchResult>>(emptyList())
     var searched by mutableStateOf(false)
+    var diagnosticsOpen by mutableStateOf(false)
+    var networkTrace by mutableStateOf("")
     private val perSource = HashMap<String, List<SearchResult>>()
     private var searchToken = 0
     private var searchJob: Job? = null
     private var searchOrder: List<BookSource> = emptyList()
     private var detailJob: Job? = null
+    private var loginPresenter: ((BookSource) -> Unit)? = null
+
+    fun bindLoginPresenter(presenter: (BookSource) -> Unit) {
+        loginPresenter = presenter
+    }
+
+    fun requestLogin(source: BookSource) {
+        val presenter = loginPresenter
+        if (presenter == null) {
+            say("无法打开登录页", true)
+            return
+        }
+        try {
+            presenter(source)
+        } catch (e: SourceLoginException) {
+            say("无法打开登录页：${e.message}", true)
+        } catch (_: Throwable) {
+            say("无法打开登录页（界面初始化失败）", true)
+        }
+    }
+
+    fun onLoginClosed() {
+        if (!closed) say("登录页已关闭。可点「重试」继续搜索。")
+    }
+
+    fun toggleDiagnostics() {
+        diagnosticsOpen = !diagnosticsOpen
+        if (diagnosticsOpen) refreshNetworkTrace()
+    }
+
+    fun refreshNetworkTrace() {
+        networkTrace = client.lastNetworkTrace()
+    }
 
     fun filePickerAvailable(): Boolean = try { listener.supportsFilePicker() } catch (t: Throwable) { false }
 
@@ -715,6 +793,8 @@ internal class SourceController(
             throw c
         } catch (t: Throwable) {
             failure = describe(t)
+        } finally {
+            if (!closed) refreshNetworkTrace()
         }
         if (token != searchToken) return // a newer query owns the screen now
         statuses = statuses.map {
@@ -1343,6 +1423,21 @@ private fun SearchTab(c: SourceController, ui: Palette2) {
                 if (c.sources.isEmpty()) "还没有书源，请到「书源」页导入。" else "将同时搜索 $enabled 个已启用的书源，单个失败不影响其他。",
                 ui.muted, 13,
             )
+            Spacer(Modifier.height(4.dp))
+            Btn(if (c.diagnosticsOpen) "收起网络诊断" else "网络诊断", ui, { c.toggleDiagnostics() })
+            if (c.diagnosticsOpen) {
+                Spacer(Modifier.height(6.dp))
+                Card(ui) {
+                    Label("最近一次书源请求（已脱敏，包含失败与重定向）", ui.muted, 13)
+                    Label(
+                        c.networkTrace.ifEmpty { "目前还没有网络请求记录。" },
+                        ui.ink,
+                        12,
+                        lineHeight = 18,
+                    )
+                    Btn("刷新诊断", ui, { c.refreshNetworkTrace() })
+                }
+            }
         }
         items(c.statuses, key = { "s" + it.id }) { status ->
             Row(
@@ -1356,7 +1451,11 @@ private fun SearchTab(c: SourceController, ui: Palette2) {
                     Phase.Failed -> "${status.name}：${status.message}"
                 }
                 Label(text, if (status.phase == Phase.Failed) ui.danger else ui.muted, 13, modifier = Modifier.weight(1f))
-                if (status.phase == Phase.Failed) Btn("重试", ui, { c.retrySearch(status.id) })
+                if (status.phase == Phase.Failed) {
+                    val source = c.sources.firstOrNull { it.id == status.id }
+                    if (source != null) Btn("登录", ui, { c.requestLogin(source) })
+                    Btn("重试", ui, { c.retrySearch(status.id) })
+                }
             }
         }
         if (c.searched && c.results.isEmpty() && c.statuses.none { it.phase == Phase.Loading }) {
@@ -1425,8 +1524,11 @@ private fun SourcesTab(c: SourceController, ui: Palette2) {
                 }
                 Label(source.baseUrl, ui.muted, 12, maxLines = 1)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Btn("登录", ui, { c.requestLogin(source) }, filled = true)
                     Btn(if (source.enabled) "停用" else "启用", ui, { c.toggle(source) })
                     Btn("编辑/测试", ui, { c.openEditor(source) })
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Btn("清缓存", ui, { c.clearSourceCache(source) })
                 }
                 if (c.pendingDelete == source.id) {
@@ -1620,6 +1722,11 @@ private fun PreviewPage(c: SourceController, ui: Palette2, st: PreviewState) {
 private fun EditPage(c: SourceController, ui: Palette2, st: EditState) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Label("规则 JSON（保存时会完整校验，失败不会改动已有书源）", ui.muted, 13)
+        Label(
+            "登录地址 loginUrl 可选，必须是 HTTPS；留空时使用 baseUrl。字符集 charset 可填 auto、UTF-8、GBK 或 GB18030。可直接编辑下方 JSON。",
+            ui.muted,
+            12,
+        )
         Spacer(Modifier.height(4.dp))
         Field(st.text, { st.text = it }, ui, "书源 JSON", false, modifier = Modifier.heightIn(min = 240.dp))
         Spacer(Modifier.height(8.dp))

@@ -8,7 +8,7 @@ try{
     New-Item -ItemType Directory -Force -Path '.tools/source-tests' | Out-Null
     $app='app/src/main/java/com/quietreader/app'
     & (Join-Path $javaRoot 'bin/javac.exe') -encoding UTF-8 -cp $cp -d '.tools/source-tests' `
-        "$app/BookSource.java" "$app/LegadoDefaultRule.java" "$app/LegadoSourceMapper.java" "$app/SourceClient.java" "$app/SourceRepository.java" `
+        "$app/BookSource.java" "$app/LegadoDefaultRule.java" "$app/LegadoSourceMapper.java" "$app/SourceClient.java" "$app/NetworkCookieBridge.java" "$app/NetworkDiagnostics.java" "$app/SourceRepository.java" `
         "$app/SourceRuleException.java" "$app/SourceLibrary.java" "$app/TxtBook.java" 'tests/SourceRulesTest.java' 'tests/SourceLibraryTest.java' 'tests/LegadoCompatTest.java' 'tests/LegadoDefaultRuleTest.java'
     if($LASTEXITCODE -ne 0){throw 'Source test compilation failed'}
     & (Join-Path $javaRoot 'bin/java.exe') '-Dfile.encoding=UTF-8' -cp ".tools/source-tests;$cp" com.quietreader.app.SourceRulesTest

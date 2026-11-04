@@ -11,7 +11,6 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.MalformedURLException;
 import java.net.URL;
-import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -57,8 +56,14 @@ import org.jsoup.select.Elements;
  *       total wall-clock budget ({@value #TOTAL_TIMEOUT_MS} ms) for one public call so a slowly
  *       trickling response cannot hold a task forever.</li>
  *   <li>Response size caps; a declared {@code Content-Length} over the cap aborts before reading.</li>
- *   <li>Charset from the {@code Content-Type} header, then a {@code <meta charset>} sniff, then
- *       UTF-8 with the GB18030 fallback used by {@link TxtBook}.</li>
+ *   <li>Charset: a BOM, then an explicit source charset such as GBK, then the
+ *       {@code Content-Type} header, a {@code <meta charset>} sniff, and finally the UTF-8 /
+ *       GB18030 fallback used by {@link TxtBook}.</li>
+ *   <li>WebView login cookies are bridged through Android {@code CookieManager}. Cookies are sent
+ *       to HTTPS requests and response cookies are retained across redirects without being logged.</li>
+ *   <li>The latest request exposes a sanitised original/final URL trace, HTTP statuses, raw
+ *       {@code Location} headers, and whether a hop came from the website or application URL
+ *       resolution. Credentials are removed before a trace can be displayed.</li>
  *   <li>Connections and streams are always closed / disconnected.</li>
  * </ul>
  *
@@ -83,8 +88,9 @@ import org.jsoup.select.Elements;
  * network unless {@code refresh} is true, which is what 追更 uses to bypass the cache.</p>
  *
  * <h3>Not supported</h3>
- * No JavaScript execution, no login / cookies, no POST, no multi-page chapters, and no rule language
- * beyond {@code selector@attr}.
+ * No JavaScript execution in fetched book pages, no form POST, no multi-page chapters, and no rule
+ * language beyond {@code selector@attr}. Authentication uses a separate WebView login screen whose
+ * cookies this client can read.
  */
 public final class SourceClient {
     /** Cap on one search page worth of hits. */
@@ -118,10 +124,6 @@ public final class SourceClient {
     private static final String USER_AGENT =
             "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) QuietReader/1.0";
 
-    private static final Pattern CONTENT_TYPE_CHARSET =
-            Pattern.compile("(?i)charset\\s*=\\s*\"?\\s*([A-Za-z0-9_.:-]+)");
-    private static final Pattern META_CHARSET =
-            Pattern.compile("(?i)<meta[^>]+charset\\s*=\\s*[\"']?\\s*([A-Za-z0-9_.:-]+)");
     private static final Pattern NOISE_LINE = Pattern.compile(
             "^(上一[章页]|下一[章页]|返回目录|目\\s*录|加入书签|投推荐票|章节错误.*|本章未完.*"
                     + "|请记住本站.*|手机用户请浏览.*|.*最新章节.*|.*txt下载.*)$",
@@ -153,6 +155,8 @@ public final class SourceClient {
     /** Rule fingerprints by source instance; recomputing them per chapter would be wasteful. */
     private final Map<BookSource, String> fingerprints =
             Collections.synchronizedMap(new WeakHashMap<BookSource, String>());
+    private final NetworkCookieBridge cookies = NetworkCookieBridge.create();
+    private volatile NetworkDiagnostics.Trace lastNetworkTrace;
     private volatile boolean cancelled;
 
     public SourceClient(Context context) {
@@ -202,6 +206,15 @@ public final class SourceClient {
         return cancelled;
     }
 
+    /**
+     * Latest request trace as one safe line, including every website redirect and the final URL.
+     * Empty before the first request. Cookie and authorization headers are never included.
+     */
+    public String lastNetworkTrace() {
+        NetworkDiagnostics.Trace trace = lastNetworkTrace;
+        return trace == null ? "" : trace.describe();
+    }
+
     // ------------------------------------------------------------------ search
 
     /**
@@ -218,8 +231,8 @@ public final class SourceClient {
         Deadline deadline = new Deadline();
         checkCancelled(deadline);
         requireUsable(source);
-        String searchUrl = source.searchUrl(query);
-        Page page = fetch(searchUrl, MAX_HTML_BYTES, deadline);
+        String searchUrl = searchUrlOf(source, query);
+        Page page = fetch(searchUrl, MAX_HTML_BYTES, deadline, configuredCharsetOf(source));
         Document document = Jsoup.parse(page.body, page.url);
         checkCancelled(deadline);
 
@@ -233,6 +246,7 @@ public final class SourceClient {
         for (Element row : rows) {
             String title = source.search.title.apply(row, page.url);
             String detailUrl = source.search.detailUrl.apply(row, page.url);
+            recordRuleResolution(source.search.detailUrl, row, page.url, detailUrl);
             if (title.isEmpty() || detailUrl.isEmpty() || !isHttps(detailUrl)) continue;
             String author = source.search.author.apply(row, page.url);
             String cover = source.search.cover.apply(row, page.url);
@@ -323,15 +337,17 @@ public final class SourceClient {
             if (cached != null && !cached.isEmpty()) return cached;
         }
 
-        Page detailPage = fetch(detailUrl, MAX_HTML_BYTES, deadline);
+        String configuredCharset = configuredCharsetOf(source);
+        Page detailPage = fetch(detailUrl, MAX_HTML_BYTES, deadline, configuredCharset);
         Document detailDocument = Jsoup.parse(detailPage.body, detailPage.url);
         Page tocPage = detailPage;
         Document tocDocument = detailDocument;
 
         String tocUrl = source.detail.tocUrl.apply(detailDocument, detailPage.url);
+        recordRuleResolution(source.detail.tocUrl, detailDocument, detailPage.url, tocUrl);
         if (!tocUrl.isEmpty() && !tocUrl.equals(detailPage.url)) {
             if (!isHttps(tocUrl)) throw new SourceRuleException("目录页链接不是 HTTPS，已拒绝访问");
-            tocPage = fetch(tocUrl, MAX_HTML_BYTES, deadline);
+            tocPage = fetch(tocUrl, MAX_HTML_BYTES, deadline, configuredCharset);
             tocDocument = Jsoup.parse(tocPage.body, tocPage.url);
         }
         checkCancelled(deadline);
@@ -346,6 +362,7 @@ public final class SourceClient {
         for (Element row : rows) {
             String title = source.toc.title.apply(row, tocPage.url);
             String url = source.toc.url.apply(row, tocPage.url);
+            recordRuleResolution(source.toc.url, row, tocPage.url, url);
             if (title.isEmpty() || url.isEmpty() || !isHttps(url)) continue;
             if (unique.containsKey(url)) continue;
             unique.put(url, new Chapter(title, url));
@@ -394,7 +411,7 @@ public final class SourceClient {
             if (cached != null) return cached;
         }
 
-        Page page = fetch(url, MAX_HTML_BYTES, deadline);
+        Page page = fetch(url, MAX_HTML_BYTES, deadline, configuredCharsetOf(source));
         Document document = Jsoup.parse(page.body, page.url);
         String text = extractContent(source, document);
         writeCachedChapter(cacheFile, text);
@@ -445,7 +462,7 @@ public final class SourceClient {
         Deadline deadline = new Deadline();
         checkCancelled(deadline);
         BookSource.requireHttps(url == null ? "" : url.trim(), "书源链接");
-        Page page = fetch(url.trim(), MAX_SOURCE_JSON_BYTES, deadline);
+        Page page = fetch(url.trim(), MAX_SOURCE_JSON_BYTES, deadline, "");
         return page.body;
     }
 
@@ -641,12 +658,16 @@ public final class SourceClient {
 
     // -------------------------------------------------------------------- HTTP
 
-    private Page fetch(String url, int maxBytes, Deadline deadline) throws IOException, SourceRuleException {
+    private Page fetch(String url, int maxBytes, Deadline deadline, String configuredCharset)
+            throws IOException, SourceRuleException {
         IOException failure = null;
+        // One builder for every attempt so the published trace keeps the first attempt's chain.
+        NetworkDiagnostics.Builder trace = NetworkDiagnostics.Trace.builder(url);
         for (int attempt = 0; attempt < 2; attempt++) {
             checkCancelled(deadline);
+            if (attempt > 0) trace.retry(attempt + 1, failure == null ? "" : messageOf(failure));
             try {
-                return fetchOnce(url, maxBytes, deadline);
+                return fetchOnce(url, maxBytes, deadline, configuredCharset, trace);
             } catch (CancelledException stop) {
                 throw stop;
             } catch (HttpStatusException status) {
@@ -665,84 +686,140 @@ public final class SourceClient {
         throw failure == null ? new IOException("网络请求失败") : failure;
     }
 
-    private Page fetchOnce(String url, int maxBytes, Deadline deadline)
+    private Page fetchOnce(String url, int maxBytes, Deadline deadline, String configuredCharset,
+                           NetworkDiagnostics.Builder trace)
             throws IOException, SourceRuleException {
         String current = url;
         Set<String> visited = new LinkedHashSet<>();
         visited.add(current);
-        for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
-            checkCancelled(deadline);
-            URL target;
-            try {
-                target = new URL(current);
-            } catch (MalformedURLException bad) {
-                throw new IOException("地址格式不正确，无法访问");
-            }
-            if (!"https".equalsIgnoreCase(target.getProtocol())) {
-                throw new SourceRuleException("仅允许访问 HTTPS 地址，已拒绝 " + target.getProtocol() + ":// 链接");
-            }
-            HttpURLConnection connection = null;
-            boolean registered = false;
-            try {
-                connection = (HttpURLConnection) target.openConnection();
-                int remaining = deadline.remainingMillis();
-                connection.setConnectTimeout(Math.min(CONNECT_TIMEOUT_MS, remaining));
-                connection.setReadTimeout(Math.min(READ_TIMEOUT_MS, remaining));
-                connection.setInstanceFollowRedirects(false);
-                connection.setUseCaches(false);
-                connection.setRequestProperty("User-Agent", USER_AGENT);
-                connection.setRequestProperty("Accept",
-                        "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.5");
-                connection.setRequestProperty("Accept-Encoding", "identity");
-                connection.setRequestProperty("Connection", "close");
-                synchronized (cancelLock) {
-                    if (cancelled) throw new CancelledException("请求已取消");
-                    inFlight.add(connection);
-                    registered = true;
-                }
-
-                int code = connection.getResponseCode();
-                if (code >= 300 && code < 400) {
-                    String location = connection.getHeaderField("Location");
-                    if (location == null || location.trim().isEmpty()) {
-                        throw new IOException("服务器返回 " + code + " 重定向但缺少 Location 头");
-                    }
-                    String next = BookSource.resolveUrl(current, location.trim());
-                    if (!visited.add(next)) {
-                        throw new IOException("重定向出现循环（" + next + "），已停止");
-                    }
-                    current = next;
-                    continue;
-                }
-                if (code < 200 || code >= 300) {
-                    throw new HttpStatusException(code, "网站返回 HTTP " + code);
-                }
-                long declared = connection.getContentLengthLong();
-                if (declared > maxBytes) {
-                    throw new IOException("响应内容过大（" + declared + " 字节，上限 " + maxBytes + " 字节）");
-                }
-                InputStream stream = connection.getInputStream();
-                String encoding = connection.getContentEncoding();
-                if (encoding != null && encoding.toLowerCase(Locale.ROOT).contains("gzip")) {
-                    stream = new GZIPInputStream(stream);
-                }
-                byte[] body;
+        int finalStatus = 0;
+        boolean traceRecorded = false;
+        try {
+            for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+                checkCancelled(deadline);
+                URL target;
                 try {
-                    body = readLimited(stream, maxBytes, deadline);
-                } finally {
-                    closeQuietly(stream);
+                    target = new URL(current);
+                } catch (MalformedURLException bad) {
+                    String message = "地址格式不正确，无法访问：" + NetworkDiagnostics.safeUrl(current);
+                    publishTrace(trace.finish(current, finalStatus, message));
+                    traceRecorded = true;
+                    throw new IOException(message);
                 }
-                return new Page(current, decode(body, connection.getContentType()));
-            } finally {
-                if (registered) {
+                if (!"https".equalsIgnoreCase(target.getProtocol())) {
+                    String message = "仅允许访问 HTTPS 地址，已拒绝 "
+                            + target.getProtocol() + ":// 链接：" + NetworkDiagnostics.safeUrl(current);
+                    publishTrace(trace.finish(current, finalStatus, message));
+                    traceRecorded = true;
+                    throw new SourceRuleException(message);
+                }
+                HttpURLConnection connection = null;
+                boolean registered = false;
+                try {
+                    connection = (HttpURLConnection) target.openConnection();
+                    int remaining = deadline.remainingMillis();
+                    connection.setConnectTimeout(Math.min(CONNECT_TIMEOUT_MS, remaining));
+                    connection.setReadTimeout(Math.min(READ_TIMEOUT_MS, remaining));
+                    connection.setInstanceFollowRedirects(false);
+                    connection.setUseCaches(false);
+                    connection.setRequestProperty("User-Agent", USER_AGENT);
+                    connection.setRequestProperty("Accept",
+                            "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.5");
+                    connection.setRequestProperty("Accept-Encoding", "identity");
+                    connection.setRequestProperty("Connection", "close");
+                    String cookieHeader = cookies.headerFor(current);
+                    if (!cookieHeader.isEmpty()) connection.setRequestProperty("Cookie", cookieHeader);
                     synchronized (cancelLock) {
-                        inFlight.remove(connection);
+                        if (cancelled) throw new CancelledException("请求已取消");
+                        inFlight.add(connection);
+                        registered = true;
                     }
+
+                    int code = connection.getResponseCode();
+                    finalStatus = code;
+                    cookies.storeResponseCookies(current, connection.getHeaderFields());
+                    if (code >= 300 && code < 400) {
+                        String location = connection.getHeaderField("Location");
+                        if (location == null || location.trim().isEmpty()) {
+                            String message = "服务器返回 " + code + " 重定向但缺少 Location 头";
+                            publishTrace(trace.finish(current, code, message));
+                            traceRecorded = true;
+                            throw new IOException(message);
+                        }
+                        String next = BookSource.resolveUrl(current, location.trim());
+                        trace.websiteRedirect(current, code, location.trim(), next);
+                        if (!isHttps(next)) {
+                            String message = "网站将 HTTPS 请求重定向到非 HTTPS 地址，"
+                                    + "为保护账号与内容未自动升级或继续访问。"
+                                    + " 原地址：" + NetworkDiagnostics.safeUrl(current)
+                                    + "；HTTP " + code + " Location："
+                                    + NetworkDiagnostics.safeUrl(location.trim())
+                                    + "；解析后：" + NetworkDiagnostics.safeUrl(next);
+                            publishTrace(trace.finish(next, code, message));
+                            traceRecorded = true;
+                            throw new SourceRuleException(message);
+                        }
+                        if (!visited.add(next)) {
+                            String message = "重定向出现循环（" + NetworkDiagnostics.safeUrl(next)
+                                    + "），已停止";
+                            publishTrace(trace.finish(next, code, message));
+                            traceRecorded = true;
+                            throw new IOException(message);
+                        }
+                        current = next;
+                        continue;
+                    }
+                    if (code < 200 || code >= 300) {
+                        trace.httpStatus(current, code);
+                        HttpStatusException status = new HttpStatusException(code,
+                                "网站返回 HTTP " + code + "：" + NetworkDiagnostics.safeUrl(current));
+                        publishTrace(trace.finish(current, code, status.getMessage()));
+                        traceRecorded = true;
+                        throw status;
+                    }
+                    long declared = connection.getContentLengthLong();
+                    if (declared > maxBytes) {
+                        String message = "响应内容过大（" + declared + " 字节，上限 "
+                                + maxBytes + " 字节）";
+                        publishTrace(trace.finish(current, code, message));
+                        traceRecorded = true;
+                        throw new IOException(message);
+                    }
+                    InputStream stream = connection.getInputStream();
+                    String encoding = connection.getContentEncoding();
+                    if (encoding != null && encoding.toLowerCase(Locale.ROOT).contains("gzip")) {
+                        stream = new GZIPInputStream(stream);
+                    }
+                    byte[] body;
+                    try {
+                        body = readLimited(stream, maxBytes, deadline);
+                    } finally {
+                        closeQuietly(stream);
+                    }
+                    String decoded = NetworkDiagnostics.decodeResponse(
+                            body, connection.getContentType(), configuredCharset);
+                    publishTrace(trace.finish(current, code, ""));
+                    traceRecorded = true;
+                    return new Page(current, decoded);
+                } finally {
+                    if (registered) {
+                        synchronized (cancelLock) {
+                            inFlight.remove(connection);
+                        }
+                    }
+                    if (connection != null) connection.disconnect();
                 }
-                if (connection != null) connection.disconnect();
             }
+            String message = "重定向次数超过 " + MAX_REDIRECTS + " 次，已停止";
+            publishTrace(trace.finish(current, finalStatus, message));
+            traceRecorded = true;
+            throw new IOException(message);
+        } catch (SourceRuleException | IOException failure) {
+            if (!traceRecorded) {
+                publishTrace(trace.finish(current, finalStatus, messageOf(failure)));
+            }
+            throw failure;
         }
-        throw new IOException("重定向次数超过 " + MAX_REDIRECTS + " 次，已停止");
     }
 
     private byte[] readLimited(InputStream input, int maxBytes, Deadline deadline) throws IOException {
@@ -763,54 +840,51 @@ public final class SourceClient {
         return output.toByteArray();
     }
 
-    private static String decode(byte[] data, String contentType) {
-        Charset declared = charsetFromHeader(contentType);
-        if (declared == null) declared = charsetFromMeta(data);
-        if (declared == null) return TxtBook.decode(data);
-        int offset = bomOffset(data);
-        try {
-            return new String(data, offset, data.length - offset, declared);
-        } catch (RuntimeException unexpected) {
-            return TxtBook.decode(data);
+    private void recordRuleResolution(BookSource.Rule rule, Element context, String page, String resolved) {
+        NetworkDiagnostics.Trace trace = lastNetworkTrace;
+        if (trace == null || resolved == null || resolved.isEmpty()) return;
+        String raw = resolved;
+        if (rule.chain != null) {
+            for (String value : rule.chain.values(context)) {
+                if (!value.trim().isEmpty()) { raw = value.trim(); break; }
+            }
+        } else {
+            Element target = rule.first(context);
+            if (target != null && !rule.attr.isEmpty()) {
+                raw = target.attr(rule.attr.replace("abs:", "")).trim();
+            }
         }
+        publishTrace(trace.withAppResolution(page, raw, resolved));
     }
 
-    private static Charset charsetFromHeader(String contentType) {
-        if (contentType == null) return null;
-        Matcher matcher = CONTENT_TYPE_CHARSET.matcher(contentType);
-        if (!matcher.find()) return null;
-        return toCharset(matcher.group(1));
+    private void publishTrace(NetworkDiagnostics.Trace trace) {
+        lastNetworkTrace = trace;
     }
 
-    private static Charset charsetFromMeta(byte[] data) {
-        int length = Math.min(data.length, 4096);
-        String head = new String(data, 0, length, StandardCharsets.ISO_8859_1);
-        Matcher matcher = META_CHARSET.matcher(head);
-        if (!matcher.find()) return null;
-        return toCharset(matcher.group(1));
+    private static String configuredCharsetOf(BookSource source) {
+        return source == null || source.charset == null ? "" : source.charset;
     }
 
-    private static Charset toCharset(String name) {
-        if (name == null) return null;
-        String normalized = name.trim();
-        if (normalized.isEmpty()) return null;
-        String lower = normalized.toLowerCase(Locale.ROOT);
-        if (lower.equals("gb2312") || lower.equals("gbk") || lower.equals("gb_2312-80")) {
-            normalized = "GB18030";
+    /**
+     * Applies the coordinated source charset to the search placeholder. With no explicit charset,
+     * the existing BookSource.searchUrl path remains the only implementation and stays UTF-8.
+     */
+    private static String searchUrlOf(BookSource source, String query) throws SourceRuleException {
+        String charset = configuredCharsetOf(source);
+        String normalized = charset == null ? "" : charset.trim();
+        if (normalized.isEmpty() || normalized.equalsIgnoreCase("auto")
+                || normalized.equalsIgnoreCase("automatic")) {
+            return source.searchUrl(query);
         }
-        try {
-            if (!Charset.isSupported(normalized)) return null;
-            return Charset.forName(normalized);
-        } catch (RuntimeException unsupported) {
-            return null;
+        String keyword = query == null ? "" : query.trim();
+        if (keyword.isEmpty()) throw new SourceRuleException("搜索关键词不能为空");
+        if (keyword.length() > BookSource.MAX_QUERY_CHARS) {
+            throw new SourceRuleException("搜索关键词过长（最多 " + BookSource.MAX_QUERY_CHARS + " 字）");
         }
-    }
-
-    private static int bomOffset(byte[] data) {
-        if (data.length >= 3 && (data[0] & 0xff) == 0xEF && (data[1] & 0xff) == 0xBB && (data[2] & 0xff) == 0xBF) {
-            return 3;
-        }
-        return 0;
+        String encoded = NetworkDiagnostics.encodeFormComponent(keyword, charset);
+        String url = source.searchUrlTemplate.replace(BookSource.QUERY_PLACEHOLDER, encoded);
+        BookSource.requireHttps(url, "搜索地址");
+        return url;
     }
 
     private void pauseBeforeRetry(Deadline deadline) throws IOException {

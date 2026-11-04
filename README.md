@@ -1,30 +1,24 @@
 # 静读 · 安卓极简阅读器
 
-轻量 Android 阅读器。本分支提供 **1.0.0-beta04 / code 18** 测试版：循环摩天轮分组书架、蓝白双主题，以及 Legado JSON 的基础 HTML 规则子集。实际接入 RikkaUI 与 Miuix，保留 TXT 阅读和 Canvas 立体书架引擎。正式 1.0 尚未发布。
+轻量 Android 阅读器。本分支提供 **1.0.0-beta05 / code 19** 测试版：顶部标签切组、明确的单本/批量分组管理，以及 HTTPS 书源诊断、GBK 配置和站内登录。正式 1.0 尚未发布。
 
 ## 1.0 开发中
 
-**[下载 1.0.0-beta04 测试 APK](artifacts/quiet-reader-1.0.0-beta04.apk)**（相对路径，在仓库页面打开）：2,711,938 字节（2.59 MiB），Android 13+，targetSdk 35，沿用 beta02 / beta03 测试签名。SHA-256：`361C1B372C0E8B1605E90B591A2BAE6E681E11A3C6B968D6944C5FA94CB8B1A2`。
+**[下载 1.0.0-beta05 测试 APK](artifacts/quiet-reader-1.0.0-beta05.apk)** · [GitHub 直接下载](https://github.com/lishangyin2008/android-minimal-reader/raw/refs/heads/feature/1.0-overhaul/artifacts/quiet-reader-1.0.0-beta05.apk)。Android 13+，targetSdk 35，沿用原测试签名。2,789,762 字节（2.66 MiB）。SHA-256：`9645B9C1CCD9E84E2CD6020010785445E9DA6CC63F1570A6165F779C5FC42BB4`。最终验证见 [当前进度](docs/当前进度.md)。私有仓库下载需相应权限。
 
-直接下载链接（分支 raw）：[quiet-reader-1.0.0-beta04.apk](https://github.com/lishangyin2008/android-minimal-reader/raw/refs/heads/feature/1.0-overhaul/artifacts/quiet-reader-1.0.0-beta04.apk)。交付分支为 `feature/1.0-overhaul`；私有仓库下载需要相应访问权限。
+- **分组切换**：顶部横向标签点击直达，“全部”显示完整分组列表；保留摩天轮过渡、落书后切组和每组选书记忆。组内选书物理参数保持 beta04。
+- **书籍分组管理**：“分组 → 选择书籍 / 批量移动”，按书名或作者搜索，逐本勾选、仅选此本、全选筛选结果，再移入已有组或新建组。移动只修改分组归属；删除组不会删除书。
+- **书源网络**：每跳 HTTPS 限制、请求与 Location 诊断、显式 GBK 查询编码与响应解码；书源卡片和搜索失败处可打开站内登录，用户自行输入账号，Cookie 与网络客户端共享。
+- **Wenku8**：[HTTPS/GBK 配置示例](docs/examples/wenku8-https-gbk.json)；[实际请求与根因记录](docs/书源网络诊断.md)。未登录时站点可能返回 HTTP 登录重定向，App 继续拒绝；先打开 HTTPS 登录页，再重试搜索。也可能遇到 Cloudflare 403。真实登录后的搜索/目录/正文尚未验收。
+- **保留**：蓝白双主题、TXT 阅读、Canvas 立体/平面书架、阅读位置、目录、书签、排版、演示数据与网络书缓存/追更/换源。
 
-Debug、Release/R8 与完整 Debug Lint 构建均通过，Lint 为 0 错误、35 警告、10 提示。本地回归全部通过，详见 [当前进度](docs/当前进度.md)。设备上的观感、手感、帧率、横竖屏、大字体、覆盖升级与真实书源仍未验收。
+体验书架：主页上滑进入书架，横滑选书；顶部标签选组，也可在顶部空白区竖拖切组。演示数据仍可在分组管理中添加或清除，用户真实书不会随演示组被删除。
 
-旧版下载保留：[beta03 APK](artifacts/quiet-reader-1.0.0-beta03.apk)，[beta02 远端下载](https://github.com/lishangyin2008/android-minimal-reader/raw/refs/heads/feature/1.0-overhaul/artifacts/quiet-reader-1.0.0-beta02.apk)。
+Legado 支持仍是有限 HTML 子集：显式 `@css:`、受限默认 class/id/tag 链、逐父元素非负索引及文本/属性提取。搜索只取第一页；不支持完整 Legado 引擎、JS 规则、XPath、JSONPath、自定义请求头、POST、复杂请求和分页。原生 JSON 网页登录已支持，**Legado 登录脚本与 loginUrl 映射仍不支持**。准确范围与配置见 [书源格式](docs/书源格式.md)。
 
-- **蓝白双主题**：浅色冷白与蓝色强调、深色蓝灰对应配色；正文纸张主题独立保留。
-- **摩天轮分组书架**：右下圆心的循环圆弧，分组座舱保持直立；拖动时邻组聚拢，松手吸附后沿原弧散开。分组管理、书籍移动与两种展示模式保留。
-- **右侧竖直刻度滑条**：滑动或轻点刻度切组、逐档轻触觉；当前选中书先落回，再切组，停稳后抬起目标组上次选中的书。转动期间隐藏书籍信息。
-- **自定义书源**：原生 JSON 与 Legado 显式 `@css:`、默认 `class/id/tag` HTML 规则子集导入、跨源搜索、目录/正文预览、缓存、加入书架、追更和换源。
-- **非破坏数据升级**：旧书籍与位置继续保留；新增分组、阅读计时和网络书关联。
+真机手感、视觉、帧率、横竖屏、大字、覆盖升级、真实 SQLite 批量移动及 Android WebView 登录尚未验收。本轮只构建 APK，没有连接或安装设备。详细交接见 [本轮目标与交接](docs/本轮目标与交接.md)。不包含备份、笔记增强和字体导入。
 
-以上为开发范围，不代表每项已经验收。正式进展与验证见 [当前进度](docs/当前进度.md) 和 [1.0 开发计划](docs/1.0-开发计划.md)。本轮不包含备份，也不新增笔记、高亮、摘录增强。
-
-体验书架：主页上滑进入书架，点“分组”新建组；选中一本书后，在分组面板点“移到这里”。沿右侧竖直刻度滑条拨动，或拖动顶部标题/组名空白区切组；书本区域的横滑继续用于组内选书。只有一个组时隐藏滑条。滑条支持无障碍上一组/下一组操作。
-
-演示数据：在“分组管理”中点“添加演示书架”，生成 5 组、每组 12 本原创演示短文；点“清除演示数据”只清除记录归属的演示书籍和分组。放进演示组的真实书会回到“未分组”，用户已有同名分组不会被接管。
-
-Legado 支持为基础子集：显式 `@css:` 规则，以及有限的默认 `class.NAME`、`id.NAME`、`tag.NAME` 链（最多 8 步，每个父元素内可用非负序号 `.N` 取值，并支持显式 `@text` 或属性）。导出时规则保存为 `legado:` 前缀形式，可重新导入。搜索只取第一页。**不支持完整 Legado 引擎、JavaScript、XPath、JSONPath、自定义请求头、POST、登录、复杂请求及分页**。标题、作者等标量字段取第一个非空值，与上游 Legado 的聚合方式不同；经过重叠父元素的重复元素按首次出现去重。不支持的字段会在导入时指出原因，批量导入失败不改动已有书源。不预置第三方书站；格式与示例见 [书源格式](docs/书源格式.md)，本轮设计与交接见 [目标方案](docs/本轮目标与交接.md)。
+旧包：[beta04](artifacts/quiet-reader-1.0.0-beta04.apk)、[beta03](artifacts/quiet-reader-1.0.0-beta03.apk)、[beta02](artifacts/quiet-reader-1.0.0-beta02.apk)。
 
 ## 下载 0.9.0
 

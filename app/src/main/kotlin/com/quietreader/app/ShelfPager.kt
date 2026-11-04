@@ -4,15 +4,16 @@ import android.content.Context
 import android.graphics.RectF
 import android.view.View
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitVerticalTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.verticalDrag
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
@@ -21,23 +22,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.ViewCompositionStrategy
-import androidx.compose.ui.semantics.CustomAccessibilityAction
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -222,6 +216,11 @@ private class PageBinding {
     var request: Any? = null
 }
 
+/** Lanes a gathered cabin needs to leave the screen on either side (probed up to 2.6 on wide screens). */
+internal const val JumpMargin = 2.8f
+/** Targets farther than this travel by exit-and-re-enter, so no group between is dragged across the screen. */
+internal const val FarJumpLanes = 2f * JumpMargin
+
 /** A continuous lane drives the cabins and dial; spacing opens only after the selected cabin lands. */
 private class WheelControl(initial: Float) {
     var position by mutableFloatStateOf(initial)
@@ -234,6 +233,8 @@ private class WheelControl(initial: Float) {
     var gather: Job? = null
     var lastTick = initial.roundToInt()
     var hostSelection = Long.MIN_VALUE
+    /** Group a tab tap is travelling to; the tab strip shows it instead of every group passed on the way. */
+    var pin = Long.MIN_VALUE
 }
 
 @Composable
@@ -251,38 +252,54 @@ private fun ShelfPagerHost(
     val currentPages by rememberUpdatedState(pages)
     fun publish() {
         val index = ShelfOrbit.wrap(control.position.roundToInt(), currentPages.size)
-        state.updateMotion(true, currentPages.getOrNull(index)?.id ?: selectedId)
+        val candidate = if (control.pin != Long.MIN_VALUE) control.pin else currentPages.getOrNull(index)?.id ?: selectedId
+        state.updateMotion(true, candidate)
         if (control.lastTick != control.position.roundToInt()) {
             control.lastTick = control.position.roundToInt()
-            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            if (control.pin == Long.MIN_VALUE) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         }
     }
+    /** Lowers the selected book to the shelf. Takes time in proportion to how high it is, so an interrupted motion resumes at once. */
+    suspend fun lowerBook() {
+        val from = state.selectionLift
+        if (from > .002f) {
+            Animatable(from).animateTo(0f, tween((160 * from).roundToInt().coerceAtLeast(40))) { state.updateLift(value) }
+        }
+        if (state.selectionLift != 0f) state.updateLift(0f)
+    }
+    /** Gathers the cabins; a partly gathered wheel only travels the remaining way. */
+    suspend fun gatherCabins(fullMillis: Int) {
+        val from = control.spread.value
+        if (from > .002f) control.spread.animateTo(0f, tween((fullMillis * from).roundToInt().coerceAtLeast(60)))
+    }
     fun begin() {
-        if (!state.interactive || pages.size < 2 || state.chrome?.managing == true) return
+        if (!state.interactive || pages.size < 2 || (state.chrome?.managing == true || state.chrome?.choosing == true)) return
         control.motion?.cancel()
         control.gather?.cancel()
         control.held = true
         control.ready = false
+        control.pin = Long.MIN_VALUE
         control.pendingDelta = 0f
         control.replayRemaining = 0f
         publish()
         control.gather = scope.launch {
-            val lower = Animatable(state.selectionLift)
-            lower.animateTo(0f, tween(160)) { state.updateLift(value) }
+            lowerBook()
             // Replay the distance accumulated while lowering; do not jump to the finger.
             val queued = control.pendingDelta
             control.replayRemaining = queued
             control.pendingDelta = 0f
             control.ready = true
             kotlinx.coroutines.coroutineScope {
-                launch { control.spread.animateTo(0f, tween(220)) }
-                val replay = Animatable(0f)
-                var previous = 0f
-                replay.animateTo(queued, tween(140)) {
-                    control.position += value - previous
-                    previous = value
-                    control.replayRemaining = queued - value
-                    publish()
+                launch { gatherCabins(220) }
+                if (queued != 0f) {
+                    val replay = Animatable(0f)
+                    var previous = 0f
+                    replay.animateTo(queued, tween(140)) {
+                        control.position += value - previous
+                        previous = value
+                        control.replayRemaining = queued - value
+                        publish()
+                    }
                 }
             }
         }
@@ -293,25 +310,43 @@ private fun ShelfPagerHost(
         control.position += delta.coerceIn(-.8f, .8f)
         publish()
     }
-    fun settle(target: Int, notify: Boolean = true, velocity: Float = 0f) {
+    fun settle(target: Int, notify: Boolean = true, velocity: Float = 0f, pinned: Boolean = false) {
         val expectedSelection = state.selectedGroupId
         control.motion?.cancel()
         control.gather?.cancel()
         control.held = false
         if (currentPages.isEmpty()) { state.updateMotion(false, selectedId); return }
-        state.updateMotion(true, currentPages[ShelfOrbit.wrap(target, currentPages.size)].id)
+        val targetId = currentPages[ShelfOrbit.wrap(target, currentPages.size)].id
+        control.pin = if (pinned) targetId else Long.MIN_VALUE
+        state.updateMotion(true, targetId)
         control.motion = scope.launch {
-            val lower = Animatable(state.selectionLift)
-            lower.animateTo(0f, tween(160)) { state.updateLift(value) }
+            // The book goes down first, then the cabins gather and travel; nothing lifts while moving.
+            lowerBook()
             // Pending input is already included in target; the snap interpolates it smoothly.
             control.pendingDelta = 0f
             control.replayRemaining = 0f
-            control.spread.animateTo(0f, tween(160))
+            gatherCabins(160)
+            // A far target (tab tap across many groups) must not drag every group through the screen:
+            // the current cabin leaves, then the wheel re-enters just before the target lane.
+            val distance = target - control.position
+            var entryVelocity = velocity
+            if (abs(distance) > FarJumpLanes) {
+                val direction = sign(distance)
+                val exit = Animatable(control.position)
+                exit.animateTo(control.position + direction * JumpMargin, tween(150, easing = FastOutLinearInEasing)) {
+                    control.position = value
+                    publish()
+                }
+                control.position = target - direction * JumpMargin
+                publish()
+                entryVelocity = 0f
+            }
             val travel = Animatable(control.position)
-            travel.animateTo(target.toFloat(), spring(dampingRatio = 1f, stiffness = 380f), initialVelocity = velocity) {
+            travel.animateTo(target.toFloat(), spring(dampingRatio = 1f, stiffness = 380f), initialVelocity = entryVelocity) {
                 control.position = value
                 publish()
             }
+            control.pin = Long.MIN_VALUE
             control.position = target.toFloat()
             publish()
             control.spread.animateTo(1f, tween(290, easing = FastOutSlowInEasing))
@@ -337,6 +372,21 @@ private fun ShelfPagerHost(
         if (!control.held) return
         settle(ShelfOrbit.snap(control.position + control.pendingDelta + control.replayRemaining, velocity, currentPages.size), velocity = velocity)
     }
+    /** Tab tap: direct selection through the same lower-book, glide, land, raise sequence as a drag. */
+    fun request(groupId: Long) {
+        if (!state.interactive || (state.chrome?.managing == true || state.chrome?.choosing == true) || currentPages.size < 2) return
+        val index = currentPages.indexOfFirst { it.id == groupId }
+        if (index < 0 || (groupId == state.selectedGroupId && !state.moving)) return
+        if (!state.moving) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        settle(ShelfOrbit.nearest(control.position, index, currentPages.size).roundToInt(), pinned = true)
+    }
+    val requestNow by rememberUpdatedState(::request)
+    val chromeState = state.chrome
+    DisposableEffect(chromeState) {
+        val hook: (Long) -> Unit = { requestNow(it) }
+        chromeState?.requestGroup = hook
+        onDispose { chromeState?.let { if (it.requestGroup === hook) it.requestGroup = null } }
+    }
     val lastIds = remember { arrayOfNulls<List<Long>>(1) }
     LaunchedEffect(ids, selectedId, state.moving) {
         val target = ids.indexOf(selectedId).coerceAtLeast(0)
@@ -345,7 +395,7 @@ private fun ShelfPagerHost(
         if (lastIds[0] != ids) {
             lastIds[0] = ids
             control.motion?.cancel(); control.gather?.cancel()
-            control.held = false; control.position = target.toFloat()
+            control.held = false; control.pin = Long.MIN_VALUE; control.position = target.toFloat()
             control.spread.snapTo(1f)
             state.updateLift(1f)
             state.updateMotion(false, selectedId)
@@ -354,9 +404,10 @@ private fun ShelfPagerHost(
             settle(ShelfOrbit.nearest(control.position, target, pages.size).roundToInt(), notify = false)
         }
     }
-    LaunchedEffect(state.interactive, state.chrome?.managing) {
-        if (!state.interactive || state.chrome?.managing == true) {
+    LaunchedEffect(state.interactive, state.chrome?.managing, state.chrome?.choosing) {
+        if (!state.interactive || (state.chrome?.managing == true || state.chrome?.choosing == true)) {
             control.motion?.cancel(); control.gather?.cancel(); control.held = false
+            control.pin = Long.MIN_VALUE
             control.position = ids.indexOf(state.selectedGroupId).coerceAtLeast(0).toFloat()
             control.spread.snapTo(1f)
             state.updateLift(1f)
@@ -403,9 +454,9 @@ private fun ShelfPagerHost(
         val beginNow by rememberUpdatedState(::begin)
         val dragNow by rememberUpdatedState(::drag)
         val finishNow by rememberUpdatedState(::finish)
-        val zone = Modifier.wheelDrag(state.interactive && pages.size > 1,
-            { beginNow() }, { dragNow(it) }, { finishNow(it) })
-        // Group motion owns header whitespace; book gestures continue to select/open within a cabin.
+        val zone = Modifier.groupDrag(state.interactive && pages.size > 1 && state.chrome?.managing != true && state.chrome?.choosing != true,
+            { state.moving }, { beginNow() }, { dragNow(it) }, { finishNow(it) })
+        // Header and tab-strip whitespace own the vertical group drag; the books below the strip are untouched.
         Box(Modifier.align(Alignment.TopStart).width((maxWidth - 176.dp).coerceAtLeast(0.dp))
             .height(ShelfLayout.HeaderHeight).then(zone))
         Box(Modifier.padding(top = ShelfLayout.HeaderHeight).fillMaxWidth()
@@ -416,13 +467,6 @@ private fun ShelfPagerHost(
             Text(name, color = colors.muted.copy(alpha = .15f), fontSize = 48.sp,
                 fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(start = 22.dp, top = ShelfLayout.topReserve() + 4.dp, end = 24.dp))
-        }
-        if (pages.size > 1) {
-            GroupRail(colors, control.position, control.held, pages.size,
-                state.interactive && state.chrome?.managing != true, ::begin, ::drag, ::finish,
-                { step -> settle(control.position.roundToInt() + step) },
-                { index -> settle(ShelfOrbit.nearest(control.position, index, pages.size).roundToInt()) },
-                Modifier.align(Alignment.CenterEnd))
         }
     }
 }
@@ -507,86 +551,41 @@ private fun ShelfPageView(page: ShelfPage, palette: Palette, state: ShelfPagerSt
     })
 }
 
-private fun Modifier.wheelDrag(enabled: Boolean, start: () -> Unit, drag: (Float) -> Unit,
-    end: (Float) -> Unit): Modifier = pointerInput(enabled) {
+/**
+ * Vertical drag on the header / tab-strip whitespace. A finger landing while the wheel is still
+ * moving catches it at once (no slop needed); otherwise the wheel starts after the touch slop.
+ * Only vertical movement is claimed, so horizontal tab scrolling and book gestures are not stolen.
+ * Dragging down advances the wheel, matching the former rail direction.
+ */
+private fun Modifier.groupDrag(enabled: Boolean, moving: () -> Boolean, start: () -> Unit,
+    drag: (Float) -> Unit, end: (Float) -> Unit): Modifier = pointerInput(enabled) {
     if (!enabled) return@pointerInput
-    val tracker = VelocityTracker()
-    val unit = size.width * .38f
-    detectDragGestures(onDragStart = { tracker.resetTracking(); start() },
-        onDragEnd = { val v = tracker.calculateVelocity(); end((-v.x + v.y) / unit.coerceAtLeast(1f)) },
-        onDragCancel = { end(0f) }) { change, delta ->
-        tracker.addPosition(change.uptimeMillis, change.position)
-        drag((-delta.x + delta.y) / unit.coerceAtLeast(1f)); change.consume()
-    }
-}
-
-@Composable
-private fun GroupRail(colors: QuietColors, position: Float, held: Boolean, count: Int, enabled: Boolean,
-    start: () -> Unit, drag: (Float) -> Unit, finish: (Float) -> Unit,
-    step: (Int) -> Unit, pick: (Int) -> Unit, modifier: Modifier) {
-    val currentStart by rememberUpdatedState(start)
-    val currentDrag by rememberUpdatedState(drag)
-    val currentFinish by rememberUpdatedState(finish)
-    val currentPick by rememberUpdatedState(pick)
-    val currentCount by rememberUpdatedState(count)
-    val height = if (LocalConfiguration.current.screenHeightDp < 520) 112.dp else 208.dp
-    Canvas(modifier.padding(end = 4.dp).width(34.dp).height(height)
-        .semantics {
-            contentDescription = "分组滑条，第 ${ShelfOrbit.wrap(position.roundToInt(), count) + 1} 组，共 $count 组"
-            customActions = listOf(CustomAccessibilityAction("上一组") { if (enabled) step(-1); enabled },
-                CustomAccessibilityAction("下一组") { if (enabled) step(1); enabled })
-        }.pointerInput(enabled) {
-            if (!enabled) return@pointerInput
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false)
-                val unit = (size.height / count.coerceAtMost(7).toFloat()).coerceAtLeast(28.dp.toPx())
-                var previousY = down.position.y
-                var moved = false
-                var velocity = 0f
-                var released = false
-                var previousTime = down.uptimeMillis
-                currentStart(); down.consume()
-                try {
-                    do {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!change.pressed) {
-                            if (!moved) {
-                                val fraction = ((change.position.y - 14.dp.toPx()) /
-                                    (size.height - 28.dp.toPx())).coerceIn(0f, 1f)
-                                currentPick((fraction * (currentCount - 1)).roundToInt())
-                            }
-                            released = true
-                            if (change.uptimeMillis - previousTime > 100L) velocity = 0f
-                            break
-                        }
-                        if (event.changes.count { it.pressed } > 1) break
-                        if (abs(change.position.y - down.position.y) > viewConfiguration.touchSlop) moved = true
-                        val delta = (change.position.y - previousY) / unit
-                        val dt = (change.uptimeMillis - previousTime).coerceAtLeast(1L) / 1000f
-                        velocity = velocity * .45f + (delta / dt).coerceIn(-12f, 12f) * .55f
-                        currentDrag(delta)
-                        previousY = change.position.y; previousTime = change.uptimeMillis
-                        change.consume()
-                    } while (true)
-                } finally { currentFinish(if (released) velocity else 0f) }
+    val unit = (size.width * .38f).coerceAtLeast(1f)
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false)
+        val tracker = VelocityTracker()
+        tracker.addPosition(down.uptimeMillis, down.position)
+        var started = false
+        var finished = false
+        try {
+            var overSlop = 0f
+            val caught = moving()
+            val owner = if (caught) down else awaitVerticalTouchSlopOrCancellation(down.id) { change, over ->
+                change.consume(); overSlop = over
             }
-        }) {
-        val x = size.width / 2f
-        val top = 14.dp.toPx()
-        val bottom = size.height - top
-        drawRoundRect(colors.paper, Offset(x - 10.dp.toPx(), 0f), Size(20.dp.toPx(), size.height),
-            CornerRadius(10.dp.toPx()))
-        drawLine(colors.hairline, Offset(x, top), Offset(x, bottom), 2.dp.toPx(), StrokeCap.Round)
-        val slots = count.coerceAtMost(15)
-        for (i in 0 until slots) {
-            val y = top + (bottom - top) * i / (slots - 1).coerceAtLeast(1)
-            drawLine(colors.muted.copy(alpha = .5f), Offset(x - 4.dp.toPx(), y),
-                Offset(x + 4.dp.toPx(), y), 1.dp.toPx(), StrokeCap.Round)
+            if (owner == null) return@awaitEachGesture
+            if (caught) down.consume()
+            start(); started = true
+            if (overSlop != 0f) drag(overSlop / unit)
+            val up = verticalDrag(down.id) { change ->
+                tracker.addPosition(change.uptimeMillis, change.position)
+                drag(change.positionChange().y / unit)
+                change.consume()
+            }
+            finished = true
+            end(if (up) tracker.calculateVelocity().y / unit else 0f)
+        } finally {
+            if (started && !finished) end(0f)
         }
-        val wrapped = (((position % count) + count) % count).coerceIn(0f, (count - 1).toFloat())
-        val y = top + (bottom - top) * wrapped / (count - 1).coerceAtLeast(1)
-        drawRoundRect(colors.accent, Offset(x - (if (held) 7 else 6).dp.toPx(), y - 5.dp.toPx()),
-            Size((if (held) 14 else 12).dp.toPx(), 10.dp.toPx()), CornerRadius(5.dp.toPx()))
     }
 }

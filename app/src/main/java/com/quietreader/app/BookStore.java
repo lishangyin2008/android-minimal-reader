@@ -266,6 +266,80 @@ final class BookStore {
     }
 
     /**
+     * Moves several books to one group as one transaction. Only {@code group_id} is rewritten, so
+     * book ids, content hashes, saved offsets, timestamps and reading statistics are unchanged.
+     * The operation is all-or-none: an invalid/deleted book, an unknown target group or a database
+     * failure changes no row.
+     */
+    boolean moveBooksToGroup(List<Long> bookIds, long groupId) {
+        List<Long> ids = distinctBookIds(bookIds);
+        if (ids.isEmpty() || groupId < ShelfGroup.UNGROUPED_ID) return false;
+        SQLiteDatabase database = writable();
+        if (database == null) return false;
+        try {
+            database.beginTransaction();
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+        boolean committed = false;
+        try {
+            if (groupId != ShelfGroup.UNGROUPED_ID && !groupExists(database, groupId)) return false;
+            if (!moveRows(database, ids, groupId)) return false;
+            database.setTransactionSuccessful();
+            committed = true;
+        } catch (RuntimeException failed) {
+            return false;
+        } finally {
+            try {
+                database.endTransaction();
+            } catch (RuntimeException ignored) {
+                committed = false; // Commit failed; never report a successful move.
+            }
+        }
+        return committed;
+    }
+
+    /**
+     * Creates a named group and moves the selected books into it in one transaction. Returns the
+     * new group id, or -1 with nothing changed when the name is invalid/duplicate, any book is
+     * missing, or storage fails. This avoids leaving a new empty group after a failed batch move.
+     */
+    long moveBooksToNewGroup(List<Long> bookIds, String name) {
+        String clean = ShelfGroup.cleanName(name);
+        List<Long> ids = distinctBookIds(bookIds);
+        if (clean == null || ids.isEmpty()) return -1;
+        SQLiteDatabase database = writable();
+        if (database == null) return -1;
+        try {
+            database.beginTransaction();
+        } catch (RuntimeException unavailable) {
+            return -1;
+        }
+        long committedGroup = -1;
+        try {
+            if (groupNameTaken(database, clean, ShelfGroup.UNGROUPED_ID)) return -1;
+            ContentValues group = new ContentValues();
+            group.put("name", clean);
+            group.put("sort_order", nextGroupOrder(database));
+            group.put("created_at", System.currentTimeMillis());
+            long groupId = database.insert(GROUPS, null, group);
+            if (groupId <= ShelfGroup.UNGROUPED_ID) return -1;
+            if (!moveRows(database, ids, groupId)) return -1;
+            database.setTransactionSuccessful();
+            committedGroup = groupId;
+        } catch (RuntimeException failed) {
+            return -1;
+        } finally {
+            try {
+                database.endTransaction();
+            } catch (RuntimeException ignored) {
+                committedGroup = -1; // Commit failed; do not report a completed move.
+            }
+        }
+        return committedGroup;
+    }
+
+    /**
      * Applies a new rail order. Listed groups come first in the given order; groups left out keep
      * their relative place at the end. Returns false, with nothing written, when the request names
      * an unknown or duplicated id or the database is unavailable. All rows are rewritten inside
@@ -911,6 +985,11 @@ final class BookStore {
         if (ShelfGroup.sameName(clean, ShelfGroup.UNGROUPED_NAME)) return true;
         SQLiteDatabase database = readable();
         if (database == null) return true; // cannot verify: refuse rather than risk a duplicate
+        return groupNameTaken(database, clean, excludingId);
+    }
+
+    private static boolean groupNameTaken(SQLiteDatabase database, String clean, long excludingId) {
+        if (ShelfGroup.sameName(clean, ShelfGroup.UNGROUPED_NAME)) return true;
         try (Cursor cursor = database.query(GROUPS, new String[]{"id", "name"}, null, null,
                 null, null, null)) {
             while (cursor.moveToNext()) {
@@ -921,6 +1000,32 @@ final class BookStore {
             return true;
         }
         return false;
+    }
+
+    /** A stable, duplicate-free id list; invalid ids make the batch invalid. */
+    private static List<Long> distinctBookIds(List<Long> requested) {
+        List<Long> ids = new ArrayList<>();
+        if (requested == null) return ids;
+        for (Long id : requested) {
+            if (id == null || id <= 0) {
+                ids.clear();
+                return ids;
+            }
+            if (!ids.contains(id)) ids.add(id);
+        }
+        return ids;
+    }
+
+    /** Must run inside the caller's transaction; a missing row rolls the whole batch back. */
+    private static boolean moveRows(SQLiteDatabase database, List<Long> ids, long groupId) {
+        ContentValues values = new ContentValues();
+        values.put("group_id", groupId);
+        for (Long id : ids) {
+            if (database.update(TABLE, values, "id = ?", new String[]{Long.toString(id)}) != 1) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean groupExists(SQLiteDatabase database, long groupId) {

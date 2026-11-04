@@ -21,10 +21,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
@@ -84,6 +95,8 @@ interface ShelfChromeListener {
     fun onReorderGroups(orderedGroupIds: List<Long>)
     /** Moves the book currently selected on the shelf. */
     fun onMoveBook(groupId: Long)
+    /** Opens explicit book selection and batch moves. */
+    fun onOpenGroupManager()
     /** The "书源" button. The host decides what opens. */
     fun onSources()
     fun onAddDemoShelves()
@@ -96,8 +109,15 @@ class ShelfChromeState {
     private var selectedState = mutableLongStateOf(0L)
     private var infoState = mutableStateOf<ShelfBookInfo?>(null)
     private var managingState = mutableStateOf(false)
+    var choosing: Boolean by mutableStateOf(false)
     var moving: Boolean by mutableStateOf(false)
     var candidateGroupId: Long by mutableLongStateOf(0L)
+    /**
+     * Set by the shelf pager while it is attached: a tab tap goes through it so the cabins lower the
+     * book, glide, and only then report [ShelfChromeListener.onGroupSelected]. Null means no pager is
+     * attached, and tabs fall back to calling the listener directly.
+     */
+    var requestGroup: ((Long) -> Unit)? = null
 
     var groups: List<ShelfGroupItem>
         get() = groupsState.value
@@ -152,6 +172,7 @@ private fun ShelfChrome(colors: QuietColors, state: ShelfChromeState, listener: 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val compact = ShelfLayout.isCompact(maxHeight)
         GroupStrip(colors, state, groups, selectedIndex, listener)
+        // Header and strip whitespace stay touch-transparent: the pager underneath owns the vertical drag there.
         val info = state.info
         if (info != null && !state.moving) {
             InfoPanel(
@@ -160,14 +181,17 @@ private fun ShelfChrome(colors: QuietColors, state: ShelfChromeState, listener: 
                     .padding(start = 22.dp, bottom = ShelfLayout.infoBottomMargin(maxHeight)),
             )
         }
+        if (state.choosing) GroupChooser(colors, state, listener)
         if (state.managing) ManageSheet(colors, state, listener)
     }
 }
 
 /**
- * Group name row under the header. Dragging here moves the pager; that gesture is handled by
- * the pager host underneath (this row only owns its two buttons), so empty parts of the row do
- * not consume touches.
+ * Group tabs under the header: one horizontally scrollable row of group names. A tap selects that
+ * group directly (through the pager when attached). The tab row is only as wide as its tabs, so
+ * the space after a short row and the whole header above stay touch-transparent and the pager
+ * underneath receives the vertical group drag there. A row wider than the screen scrolls
+ * horizontally and keeps its own touches.
  */
 @Composable
 private fun GroupStrip(
@@ -177,7 +201,22 @@ private fun GroupStrip(
     selectedIndex: Int,
     listener: ShelfChromeListener,
 ) {
-    val name = groups.getOrNull(selectedIndex)?.name ?: ""
+    val scroll = rememberScrollState()
+    // Tab spans (start, width) inside the scrolled row, filled in by layout; read only to centre a tab.
+    val spans = remember { mutableStateMapOf<Long, Pair<Int, Int>>() }
+    var viewport by remember { mutableIntStateOf(0) }
+    val shownId = groups.getOrNull(selectedIndex)?.id
+    // Keep the highlighted tab centred as the candidate changes; a newer target cancels the older scroll.
+    LaunchedEffect(shownId, groups.size, viewport, shownId?.let { spans[it] }) {
+        val span = shownId?.let { spans[it] } ?: return@LaunchedEffect
+        scroll.animateScrollTo(tabCentreScroll(span.first, span.second, viewport, scroll.maxValue))
+    }
+    val select: (Long) -> Unit = { id ->
+        if (!state.managing) {
+            val route = state.requestGroup
+            if (route != null) route(id) else listener.onGroupSelected(id)
+        }
+    }
     Row(
         Modifier
             .padding(top = ShelfLayout.HeaderHeight)
@@ -188,29 +227,81 @@ private fun GroupStrip(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text(
-            text = if (groups.size > 1) "$name · ${selectedIndex + 1}/${groups.size}" else name,
-            color = colors.ink,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f).semantics {
-                contentDescription = "当前分组 $name，在此沿弧滑动切换分组"
-                customActions = buildList {
-                    groups.getOrNull(ShelfOrbit.wrap(selectedIndex - 1, groups.size))?.takeIf { groups.size > 1 }?.let { previous ->
-                        add(CustomAccessibilityAction("上一组") { listener.onGroupSelected(previous.id); true })
+        // The scrolling row below is only as wide as its tabs (horizontalScroll sizes to content), so the
+        // space after the last tab has no pointer node and the pager underneath still gets vertical drags.
+        // Groups are few, so a plain scrolled Row is enough and avoids lazy-list measuring while the wheel turns.
+        Box(Modifier.weight(1f).onSizeChanged { viewport = it.width }) {
+            Row(
+                Modifier
+                    .horizontalScroll(scroll)
+                    .semantics {
+                        contentDescription = "分组标签，共 ${groups.size} 组"
+                        if (groups.size > 1) customActions = listOf(
+                            CustomAccessibilityAction("上一组") {
+                                select(groups[ShelfOrbit.wrap(selectedIndex - 1, groups.size)].id); true
+                            },
+                            CustomAccessibilityAction("下一组") {
+                                select(groups[ShelfOrbit.wrap(selectedIndex + 1, groups.size)].id); true
+                            },
+                        )
                     }
-                    groups.getOrNull(ShelfOrbit.wrap(selectedIndex + 1, groups.size))?.takeIf { groups.size > 1 }?.let { next ->
-                        add(CustomAccessibilityAction("下一组") { listener.onGroupSelected(next.id); true })
-                    }
+                    .selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                groups.forEachIndexed { index, group ->
+                    GroupTab(
+                        colors, group, index == selectedIndex,
+                        Modifier.onGloballyPositioned {
+                            val span = it.positionInParent().x.toInt() to it.size.width
+                            if (spans[group.id] != span) spans[group.id] = span
+                        },
+                    ) { select(group.id) }
                 }
-            },
-        )
+            }
+        }
+        Button(text = "全部", onClick = { state.choosing = true }, variant = ButtonVariant.Ghost, size = ButtonSize.Sm)
         Button(text = "分组", onClick = { state.managing = true }, variant = ButtonVariant.Outline, size = ButtonSize.Sm)
         Button(text = "书源", onClick = { listener.onSources() }, variant = ButtonVariant.Outline, size = ButtonSize.Sm)
     }
 }
+
+/**
+ * One group tab. The touch target spans the whole strip height; the visible pill is smaller. Long names
+ * end in an ellipsis (the selected tab gets more room) and are still read in full by screen readers.
+ */
+@Composable
+private fun GroupTab(colors: QuietColors, group: ShelfGroupItem, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    Box(
+        modifier
+            .height(ShelfLayout.StripHeight)
+            .widthIn(min = 48.dp)
+            .selectable(selected = selected, role = Role.Tab, onClick = onClick)
+            .padding(vertical = 5.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier
+                .clip(RoundedCornerShape(16.dp))
+                .background(if (selected) colors.selected else Color.Transparent)
+                .padding(horizontal = 13.dp, vertical = 5.dp),
+        ) {
+            Text(
+                text = group.name,
+                color = if (selected) colors.accent else colors.ink,
+                fontSize = 14.sp,
+                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = if (selected) 220.dp else 150.dp),
+            )
+        }
+    }
+}
+
+/** Scroll offset that puts a tab spanning [start, start + width) in the middle of the viewport. */
+internal fun tabCentreScroll(start: Int, width: Int, viewport: Int, maxScroll: Int): Int =
+    (start + width / 2 - viewport / 2).coerceIn(0, maxScroll.coerceAtLeast(0))
 
 /** Fixed bottom-left readout for the selected book. The compact form keeps landscape phones usable. */
 @Composable
@@ -328,6 +419,10 @@ private fun ManageSheet(colors: QuietColors, state: ShelfChromeState, listener: 
                 Button(text = "完成", onClick = { state.managing = false }, variant = ButtonVariant.Ghost, size = ButtonSize.Sm)
             }
             Separator(Modifier.padding(vertical = 10.dp), color = colors.hairline)
+            Button(text = "选择书籍 / 批量移动", onClick = {
+                state.managing = false
+                listener.onOpenGroupManager()
+            }, variant = ButtonVariant.Outline, size = ButtonSize.Sm)
             if (info != null) {
                 Text("把《${info.title}》移到", color = colors.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 LazyColumn(Modifier.heightIn(max = 140.dp).padding(top = 6.dp)) {
@@ -454,6 +549,33 @@ private fun ManageSheet(colors: QuietColors, state: ShelfChromeState, listener: 
                     )
                 }
             }
+        }
+    }
+}
+
+/** Full names remain reachable even with many groups or large system text. */
+@Composable
+private fun GroupChooser(colors: QuietColors, state: ShelfChromeState, listener: ShelfChromeListener) {
+    androidx.compose.ui.window.Dialog(onDismissRequest = { state.choosing = false }) {
+        Column(Modifier.fillMaxWidth().heightIn(max = (LocalConfiguration.current.screenHeightDp - 100).coerceAtLeast(160).dp)
+            .clip(RoundedCornerShape(18.dp)).background(colors.paper).padding(18.dp)) {
+            Text("选择分组", color = colors.ink, fontSize = 18.sp, fontWeight = FontWeight.Medium)
+            LazyColumn(Modifier.weight(1f, fill = false)) {
+                items(state.groups, key = { it.id }) { group ->
+                    Row(Modifier.fillMaxWidth().selectable(
+                        selected = group.id == state.selectedGroupId, role = Role.RadioButton,
+                        onClick = {
+                            state.choosing = false
+                            val route = state.requestGroup
+                            if (route != null) route(group.id) else listener.onGroupSelected(group.id)
+                        }).padding(vertical = 14.dp)) {
+                        Text(group.name, color = if (group.id == state.selectedGroupId) colors.accent else colors.ink,
+                            fontSize = 16.sp, modifier = Modifier.weight(1f))
+                        Text("${group.count} 本", color = colors.muted, fontSize = 13.sp)
+                    }
+                }
+            }
+            Button(text = "关闭", onClick = { state.choosing = false }, variant = ButtonVariant.Ghost, size = ButtonSize.Sm)
         }
     }
 }

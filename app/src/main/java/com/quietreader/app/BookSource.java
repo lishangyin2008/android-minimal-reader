@@ -56,18 +56,24 @@ public final class BookSource {
     /** Absolute search URL containing {@value #QUERY_PLACEHOLDER}. */
     public final String searchUrlTemplate;
     public final boolean enabled;
+    /** auto, UTF-8, GBK or GB18030; applies to query encoding and page decoding. */
+    public final String charset;
+    /** Optional HTTPS login page on the source host. */
+    public final String loginUrl;
     public final SearchRules search;
     public final DetailRules detail;
     public final TocRules toc;
     public final ContentRules content;
 
-    private BookSource(String id, String name, String baseUrl, String searchUrlTemplate, boolean enabled,
+    private BookSource(String id, String name, String baseUrl, String searchUrlTemplate, boolean enabled, String charset, String loginUrl,
                        SearchRules search, DetailRules detail, TocRules toc, ContentRules content) {
         this.id = id;
         this.name = name;
         this.baseUrl = baseUrl;
         this.searchUrlTemplate = searchUrlTemplate;
         this.enabled = enabled;
+        this.charset = charset;
+        this.loginUrl = loginUrl;
         this.search = search;
         this.detail = detail;
         this.toc = toc;
@@ -77,17 +83,17 @@ public final class BookSource {
     /** Same rules, different enabled flag. */
     public BookSource withEnabled(boolean newEnabled) {
         if (newEnabled == enabled) return this;
-        return new BookSource(id, name, baseUrl, searchUrlTemplate, newEnabled, search, detail, toc, content);
+        return new BookSource(id, name, baseUrl, searchUrlTemplate, newEnabled, charset, loginUrl, search, detail, toc, content);
     }
 
     /** Same rules, different stable id / enabled flag. Used when the repository merges duplicates. */
     BookSource withIdentity(String newId, boolean newEnabled) {
         if (newId.equals(id) && newEnabled == enabled) return this;
-        return new BookSource(newId, name, baseUrl, searchUrlTemplate, newEnabled, search, detail, toc, content);
+        return new BookSource(newId, name, baseUrl, searchUrlTemplate, newEnabled, charset, loginUrl, search, detail, toc, content);
     }
 
     /**
-     * Builds the concrete search URL for {@code query}. The keyword is percent-encoded as UTF-8, so a
+     * Builds the concrete search URL for {@code query}. The keyword is percent-encoded using the configured charset (UTF-8 by default), so a
      * keyword can never inject extra query parameters.
      *
      * @throws SourceRuleException when the keyword is empty or too long
@@ -98,9 +104,13 @@ public final class BookSource {
         if (keyword.length() > MAX_QUERY_CHARS) {
             throw new SourceRuleException("搜索关键词过长（最多 " + MAX_QUERY_CHARS + " 字）");
         }
+        String queryCharset = charset.equals("auto") ? "UTF-8" : charset;
+        if (!java.nio.charset.Charset.forName(queryCharset).newEncoder().canEncode(keyword)) {
+            throw new SourceRuleException("搜索关键词含 " + queryCharset + " 无法编码的字符");
+        }
         String encoded;
         try {
-            encoded = URLEncoder.encode(keyword, "UTF-8");
+            encoded = URLEncoder.encode(keyword, queryCharset);
         } catch (UnsupportedEncodingException impossible) {
             throw new IllegalStateException("平台缺少 UTF-8 编码器", impossible);
         }
@@ -118,6 +128,8 @@ public final class BookSource {
             json.put("name", name);
             json.put("baseUrl", baseUrl);
             json.put("enabled", enabled);
+            json.put("charset", charset);
+            if (!loginUrl.isEmpty()) json.put("loginUrl", loginUrl);
 
             JSONObject searchJson = new JSONObject();
             searchJson.put("url", searchUrlTemplate);
@@ -188,6 +200,31 @@ public final class BookSource {
             enabled = (Boolean) flag;
         }
 
+        String charset = string(json, "charset");
+        charset = charset == null || charset.trim().isEmpty() ? "auto" : charset.trim();
+        if (charset.equalsIgnoreCase("auto")) charset = "auto";
+        else if (charset.equalsIgnoreCase("UTF-8")) charset = "UTF-8";
+        else if (charset.equalsIgnoreCase("GBK")) charset = "GBK";
+        else if (charset.equalsIgnoreCase("GB18030")) charset = "GB18030";
+        else throw new SourceRuleException("charset 仅支持 auto、UTF-8、GBK、GB18030");
+        String loginUrl = string(json, "loginUrl");
+        loginUrl = loginUrl == null ? "" : loginUrl.trim();
+        if (!loginUrl.isEmpty()) {
+            loginUrl = resolveUrl(baseUrl + "/", loginUrl);
+            requireHttps(loginUrl, "登录地址");
+            try {
+                URL login = new URL(loginUrl);
+                URL base = new URL(baseUrl);
+                if (!login.getHost().equalsIgnoreCase(base.getHost())
+                        || (login.getPort() < 0 ? 443 : login.getPort()) != (base.getPort() < 0 ? 443 : base.getPort())
+                        || login.getUserInfo() != null) {
+                    throw new SourceRuleException("loginUrl 必须与 baseUrl 同源且不能包含账号密码");
+                }
+            } catch (MalformedURLException bad) {
+                throw new SourceRuleException("loginUrl 不是合法的网址");
+            }
+        }
+
         JSONObject searchJson = object(json, "search");
         if (searchJson == null) throw new SourceRuleException("缺少 search 搜索规则对象");
         rejectPost(searchJson);
@@ -251,7 +288,7 @@ public final class BookSource {
         } else {
             id = derivedId(baseUrl);
         }
-        return new BookSource(id, name, baseUrl, template, enabled, search, detail, toc, content);
+        return new BookSource(id, name, baseUrl, template, enabled, charset, loginUrl, search, detail, toc, content);
     }
 
     /** SHA-256 hex of the UTF-8 bytes of {@code text}; used for ids and cache file names. */

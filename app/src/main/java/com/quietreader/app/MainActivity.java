@@ -74,6 +74,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity
     /** One shelf per group, side by side in a HorizontalPager (Compose); {@link #pagerView} is its host view. */
     private final ShelfPagerState pager = new ShelfPagerState();
     private View pagerView;
+    /** Full searchable group chooser while open; owned here so activity teardown closes it. */
+    private GroupBookManager groupBookManager;
     private static final String PREFS_SHELF = "shelf_state";
     private static final String KEY_GROUP = "group_id";
     private long savedGroupId = Long.MIN_VALUE;
@@ -490,13 +492,46 @@ public final class MainActivity extends androidx.activity.ComponentActivity
     @Override public void onMoveBook(long groupId) {
         BookStore source=store; long bookId=focusedId;
         if(source==null||bookId<0) return;
+        Book focused=findBook(bookId);
+        String title=focused==null?"":focused.title;
+        String targetName=groupName(groupId);
         io.execute(() -> {
             boolean ok=source.moveToGroup(bookId,groupId);
             runOnUiThread(() -> {
                 if(!ok) { toast("移动失败"); return; }
-                reload(() -> { focusedId=-1; refreshShelf(); toast("已移动"); });
+                reload(() -> {
+                    focusedId=-1;
+                    refreshShelf();
+                    toast(GroupBookSelection.successMessage(1,title,targetName));
+                });
             });
         });
+    }
+
+    /**
+     * Opens the full book chooser. ShelfChrome will expose this as its manager/entry callback; it is
+     * intentionally not annotated {@code @Override} until the root-owned interface adds the method.
+     * The focused shelf book starts selected so a one-book move names that book explicitly, while
+     * search, current/all scopes and multi-select cover the rest.
+     */
+    @Override public void onOpenGroupManager() {
+        BookStore source=store;
+        if(source==null) { toast("书架还在加载"); return; }
+        if(groupBookManager!=null) groupBookManager.close();
+        groupBookManager=GroupBookManager.show(this,palette,source,books,groups,
+                currentGroupId,focusedId,(count,targetId,targetName,message) -> {
+                    groupBookManager=null;
+                    reload(() -> {
+                        focusedId=-1;
+                        refreshShelf();
+                        toast(message);
+                    });
+                });
+    }
+
+    private String groupName(long groupId) {
+        for(ShelfGroup group:groups) if(group.id==groupId) return group.name;
+        return groupId==ShelfGroup.UNGROUPED_ID?ShelfGroup.UNGROUPED_NAME:"未知分组";
     }
 
     @Override public void onSources() { openSources(); }
@@ -889,6 +924,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity
         scene.setVisibility(View.VISIBLE);
         pager.setInteractive(false); // no taps while the shelf is sliding away
         chrome.setManaging(false);
+        chrome.setChoosing(false);
         shelfLayer.animate().alpha(0f).translationY(dp(160)).setDuration(190)
                 .setInterpolator(new android.view.animation.AccelerateInterpolator())
                 .withEndAction(()->shelfLayer.setVisibility(View.GONE)).start();
@@ -1010,7 +1046,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity
             if(!SourceUi.handleBack(sourceView)) closeSources();
             return;
         }
-        if(shelfOpen&&chrome.getManaging()) {
+        if(shelfOpen&&chrome.getChoosing()) {
+            chrome.setChoosing(false);
+        } else if(shelfOpen&&chrome.getManaging()) {
             chrome.setManaging(false);
         } else if(reader!=null&&reader.handleControlsBack()) {
             return;
@@ -1050,6 +1088,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity
         super.onSaveInstanceState(state);
     }
     @Override protected void onDestroy(){
+        if(groupBookManager!=null) { groupBookManager.close(); groupBookManager=null; }
         closeSources();
         flushSession();
         stopAnimation();

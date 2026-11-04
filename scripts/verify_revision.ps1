@@ -1,4 +1,4 @@
-param([ValidateSet('Debug','Release','Lint')][string]$Stage='Debug', [switch]$Clean)
+param([ValidateSet('Debug','Release','Lint')][string]$Stage='Debug', [switch]$Clean, [switch]$LowMemory)
 $ErrorActionPreference='Stop'
 $projectRoot=Split-Path -Parent $PSScriptRoot
 Push-Location $projectRoot
@@ -12,6 +12,11 @@ try {
     $task=switch($Stage) {'Debug' {':app:assembleDebug'} 'Release' {':app:assembleRelease'} 'Lint' {':app:lintDebug'}}
     [string[]]$tasks=@($task)
     if($Clean){$tasks=@(':app:clean')+$tasks}
-    & ./gradlew.bat --offline --no-daemon --stacktrace @tasks
+    [string[]]$memoryArgs=@()
+    if($LowMemory){
+        # Leave native/JIT headroom on the 4 GB build machine; does not change APK runtime settings.
+        $memoryArgs=@('-Dorg.gradle.jvmargs=-Xmx1024m -XX:+UseSerialGC -XX:ActiveProcessorCount=2 -XX:ReservedCodeCacheSize=128m -XX:HeapBaseMinAddress=8g -Dfile.encoding=UTF-8')
+    }
+    & ./gradlew.bat --offline --no-daemon --stacktrace @memoryArgs @tasks
     if($LASTEXITCODE -ne 0){throw "$Stage verification failed: $LASTEXITCODE"}
 } finally {Pop-Location}
